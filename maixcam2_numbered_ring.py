@@ -13,7 +13,7 @@ import time
 
 
 # ---------------------------- User parameters ----------------------------
-TARGET_NUMBER = "3"
+TARGET_NUMBER = "1"
 
 CAM_WIDTH = 640
 CAM_HEIGHT = 480
