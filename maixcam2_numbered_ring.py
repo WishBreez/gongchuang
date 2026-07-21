@@ -18,7 +18,13 @@ TARGET_NUMBER = "3"
 CAM_WIDTH = 640
 CAM_HEIGHT = 480
 
-OCR_MODEL = "/root/models/pp_ocr.mud"
+YOLO_MODEL = "/root/models/best.mud"
+YOLO_CONF_THRESHOLD = 0.85
+# Use a lower inference threshold only so TARGET_LOW_CONFIDENCE can be
+# distinguished from TARGET_NOT_FOUND. Acceptance is still strictly > 0.85.
+YOLO_CANDIDATE_THRESHOLD = 0.10
+YOLO_IOU_THRESHOLD = 0.45
+YOLO_DUAL_BUFFER = False
 
 GAUSSIAN_KERNEL = (5, 5)
 THRESHOLD_MODE = "adaptive"  # "otsu" or "adaptive"
@@ -26,31 +32,38 @@ ADAPTIVE_BLOCK_SIZE = 31  # Must be odd and greater than 1.
 ADAPTIVE_C = 6
 MORPH_KERNEL_SIZE = 3
 
-# Contour dimensions are measured relative to the OCR digit height.
+# Contour dimensions are measured relative to the YOLO digit-box height.
 MIN_RING_TO_DIGIT_RATIO = 1.20
-MAX_RING_TO_DIGIT_RATIO = 4.50
+MAX_RING_TO_DIGIT_RATIO = 2.50
 MIN_CIRCULARITY = 0.30
 MIN_ASPECT_RATIO = 0.45
 MAX_ASPECT_RATIO = 2.20
 
 MIN_ROI_HALF_SIZE = 80
 
-OCR_ROTATIONS = (0, 180, 90, 270)
-
-TRACK_ROI_DIAMETER_RATIO = 2.8
+TRACK_ROI_DIAMETER_RATIO = 2.0
 TRACK_MIN_DIAMETER_RATIO = 0.65
 TRACK_MAX_DIAMETER_RATIO = 1.45
+TRACK_MAX_PROCESSING_SIDE = 256  # Downscale only oversized tracking ROIs.
 TRACK_LOST_FRAMES = 3
-DEBUG_PRINT_INTERVAL = 30
-SHOW_BINARY_PREVIEW = True
+DEBUG_PRINT_INTERVAL = 100
+DISPLAY_INTERVAL = 2  # Recognition runs every frame; display updates every N frames.
+SHOW_BINARY_PREVIEW = False
+SHOW_ROI_BOX = False
 
-SEARCH_OCR = 0
+SEARCH_YOLO = 0
 TRACK_RING = 1
 
 
 def _validate_config():
     if TARGET_NUMBER not in ("1", "2", "3"):
         raise ValueError('TARGET_NUMBER must be "1", "2", or "3"')
+    if not 0.0 < YOLO_CANDIDATE_THRESHOLD < YOLO_CONF_THRESHOLD < 1.0:
+        raise ValueError(
+            "Require 0 < YOLO_CANDIDATE_THRESHOLD < YOLO_CONF_THRESHOLD < 1"
+        )
+    if not 0.0 < YOLO_IOU_THRESHOLD < 1.0:
+        raise ValueError("YOLO_IOU_THRESHOLD must be between 0 and 1")
     if THRESHOLD_MODE not in ("otsu", "adaptive"):
         raise ValueError('THRESHOLD_MODE must be "otsu" or "adaptive"')
     if GAUSSIAN_KERNEL[0] % 2 == 0 or GAUSSIAN_KERNEL[1] % 2 == 0:
@@ -61,108 +74,67 @@ def _validate_config():
         raise ValueError("TRACK_ROI_DIAMETER_RATIO must be greater than 1")
     if not 0 < TRACK_MIN_DIAMETER_RATIO < TRACK_MAX_DIAMETER_RATIO:
         raise ValueError("Invalid tracking diameter ratio range")
+    if TRACK_MAX_PROCESSING_SIDE < 32:
+        raise ValueError("TRACK_MAX_PROCESSING_SIDE must be at least 32")
     if TRACK_LOST_FRAMES < 1:
         raise ValueError("TRACK_LOST_FRAMES must be at least 1")
+    if DISPLAY_INTERVAL < 1:
+        raise ValueError("DISPLAY_INTERVAL must be at least 1")
 
 
-def _rotate_cv(img, angle):
-    if angle == 0:
-        return img
-    if angle == 90:
-        return cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
-    if angle == 180:
-        return cv2.rotate(img, cv2.ROTATE_180)
-    if angle == 270:
-        return cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
-    raise ValueError("Unsupported rotation: %s" % angle)
-
-
-def _point_to_original(x, y, angle, original_width, original_height):
-    """Map a point from a rotated image back to the original image."""
-    if angle == 0:
-        return x, y
-    if angle == 90:
-        return y, original_height - 1 - x
-    if angle == 180:
-        return original_width - 1 - x, original_height - 1 - y
-    if angle == 270:
-        return original_width - 1 - y, x
-    raise ValueError("Unsupported rotation: %s" % angle)
-
-
-def _box_points(box):
-    """Normalize PP_OCR's box representation to four (x, y) pairs."""
-    raw = box.to_list()
-    arr = np.asarray(raw, dtype=np.float32)
-    if arr.size < 8:
-        return None
-    return arr.reshape(-1, 2)[:4]
-
-
-def _normalized_digit(text):
-    text = str(text).strip().replace(" ", "")
-    return text if text in ("1", "2", "3") else None
-
-
-def detect_digits_at_rotation(frame_bgr, ocr, angle):
-    """Run exactly one OCR orientation and map boxes to original coordinates."""
-    original_height, original_width = frame_bgr.shape[:2]
-    input_width = ocr.input_width()
-    input_height = ocr.input_height()
+def detect_target_digits(maix_img, detector):
+    """Run YOLO once and return only the configured digit's accepted boxes."""
     detections = []
-
-    rotated = _rotate_cv(frame_bgr, angle)
-    rotated_height, rotated_width = rotated.shape[:2]
-    resized = cv2.resize(
-        rotated, (input_width, input_height), interpolation=cv2.INTER_LINEAR
+    saw_low_confidence_target = False
+    objects = detector.detect(
+        maix_img,
+        conf_th=YOLO_CANDIDATE_THRESHOLD,
+        iou_th=YOLO_IOU_THRESHOLD,
     )
-    ocr_img = image.cv2image(resized)
 
-    # This is the only OCR inference in a SEARCH_OCR frame.
-    for obj in ocr.detect(ocr_img):
-        digit = _normalized_digit(obj.char_str())
-        if digit is None:
+    for obj in objects:
+        if obj.class_id < 0 or obj.class_id >= len(detector.labels):
+            continue
+        digit = str(detector.labels[obj.class_id]).strip()
+        if digit != TARGET_NUMBER:
             continue
 
-        points = _box_points(obj.box)
-        if points is None:
+        score = float(obj.score)
+        if score <= YOLO_CONF_THRESHOLD:
+            saw_low_confidence_target = True
             continue
 
-        points[:, 0] *= float(rotated_width) / input_width
-        points[:, 1] *= float(rotated_height) / input_height
-        original_points = []
-        for x, y in points:
-            ox, oy = _point_to_original(
-                float(x), float(y), angle, original_width, original_height
-            )
-            original_points.append((ox, oy))
-
-        polygon = np.asarray(original_points, dtype=np.float32)
-        center = tuple(np.mean(polygon, axis=0))
-        edge_lengths = [
-            np.linalg.norm(polygon[(i + 1) % 4] - polygon[i]) for i in range(4)
-        ]
-        digit_height = max(1.0, (edge_lengths[1] + edge_lengths[3]) * 0.5)
-
+        x = float(obj.x)
+        y = float(obj.y)
+        width = float(obj.w)
+        height = float(obj.h)
+        points = np.asarray(
+            [
+                (x, y),
+                (x + width, y),
+                (x + width, y + height),
+                (x, y + height),
+            ],
+            dtype=np.float32,
+        )
         detections.append(
             {
                 "digit": digit,
-                "points": polygon,
-                "center": center,
-                "height": float(digit_height),
-                "rotation": angle,
+                "points": points,
+                "center": (x + width * 0.5, y + height * 0.5),
+                "height": max(1.0, height),
+                "score": score,
             }
         )
 
-    return detections
+    return detections, saw_low_confidence_target
 
 
 def choose_target(detections, target_number):
     matches = [item for item in detections if item["digit"] == target_number]
     if not matches:
         return None
-    # Larger OCR boxes generally contain more useful pixels and are more stable.
-    return max(matches, key=lambda item: item["height"])
+    return max(matches, key=lambda item: item["score"])
 
 
 def build_dynamic_roi(target, detections, frame_width, frame_height):
@@ -192,7 +164,7 @@ def build_dynamic_roi(target, detections, frame_width, frame_height):
             elif dy > 0:
                 y1 = min(y1, boundary)
 
-    # Guarantee enough room even if an OCR false positive is unusually close.
+    # Guarantee enough room even if a YOLO candidate is unusually close.
     minimum_half = max(MIN_ROI_HALF_SIZE * 0.5, target["height"] * 1.15)
     x0 = min(x0, cx - minimum_half)
     x1 = max(x1, cx + minimum_half)
@@ -362,14 +334,16 @@ def draw_binary_preview(canvas, processed):
 
 
 def draw_digit_boxes(canvas, detections, target):
+    if canvas is None:
+        return
     for item in detections:
         points = np.round(item["points"]).astype(np.int32)
-        color = (0, 255, 255) if item is target else (255, 160, 0)
+        color = (0, 255, 255)
         cv2.polylines(canvas, [points], True, color, 2)
         label_at = tuple(points[0])
         cv2.putText(
             canvas,
-            "%s/%d" % (item["digit"], item["rotation"]),
+            "%s %.2f" % (item["digit"], item["score"]),
             label_at,
             cv2.FONT_HERSHEY_SIMPLEX,
             0.55,
@@ -383,23 +357,16 @@ class RingTrackingState:
         self.reset()
 
     def reset(self):
-        self.mode = SEARCH_OCR
-        self.ocr_rotation_index = 0
-        self.ocr_rotation = OCR_ROTATIONS[0]
+        self.mode = SEARCH_YOLO
         self.center = None
         self.digit_offset = None
         self.locked_diameter = None
         self.current_diameter = None
         self.digit_height = None
+        self.digit_score = 0.0
         self.lost_frames = 0
 
-    def next_ocr_rotation(self):
-        angle = OCR_ROTATIONS[self.ocr_rotation_index]
-        self.ocr_rotation_index = (self.ocr_rotation_index + 1) % len(OCR_ROTATIONS)
-        self.ocr_rotation = angle
-        return angle
-
-    def lock(self, center, diameter, digit_center, digit_height, rotation):
+    def lock(self, center, diameter, digit_center, digit_height, digit_score):
         self.mode = TRACK_RING
         self.center = (float(center[0]), float(center[1]))
         self.digit_offset = (
@@ -409,17 +376,19 @@ class RingTrackingState:
         self.locked_diameter = float(diameter)
         self.current_diameter = float(diameter)
         self.digit_height = float(digit_height)
-        self.ocr_rotation = rotation
+        self.digit_score = float(digit_score)
         self.lost_frames = 0
 
 
 def _state_name(mode):
-    return "track_ring" if mode == TRACK_RING else "search_ocr"
+    return "track_ring" if mode == TRACK_RING else "search_yolo"
 
 
 def _draw_header(output, tracker, fps):
+    if output is None:
+        return
     if output.shape[1] <= 400:
-        state = "TRK" if tracker.mode == TRACK_RING else "OCR"
+        state = "TRK" if tracker.mode == TRACK_RING else "YOLO"
         cv2.putText(
             output,
             "T:%s %s %.1fFPS" % (TARGET_NUMBER, state, fps),
@@ -431,7 +400,7 @@ def _draw_header(output, tracker, fps):
         )
         cv2.putText(
             output,
-            "R:%d LOST:%d" % (tracker.ocr_rotation, tracker.lost_frames),
+            "DET:%.2f LOST:%d" % (tracker.digit_score, tracker.lost_frames),
             (5, 35),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.42,
@@ -455,7 +424,7 @@ def _draw_header(output, tracker, fps):
     )
     cv2.putText(
         output,
-        "OCR:%d LOST:%d" % (tracker.ocr_rotation, tracker.lost_frames),
+        "YOLO:%.2f LOST:%d" % (tracker.digit_score, tracker.lost_frames),
         (10, 48),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.55,
@@ -481,68 +450,75 @@ def _draw_found(output, contour_global, center, confidence, frame_width, frame_h
     center_y = int(round(center[1]))
     dx = center_x - frame_width // 2
     dy = center_y - frame_height // 2
-    cv2.drawContours(output, [contour_global], -1, (0, 255, 0), 3)
-    cv2.drawMarker(
-        output, (center_x, center_y), (0, 0, 255), cv2.MARKER_CROSS, 22, 3
-    )
-    if frame_width <= 400:
-        cv2.putText(
-            output,
-            "C:(%d,%d) D:(%+d,%+d)" % (center_x, center_y, dx, dy),
-            (5, frame_height - 22),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.43,
-            (0, 255, 0),
-            1,
+    if output is not None:
+        cv2.drawContours(output, [contour_global], -1, (0, 255, 0), 3)
+        cv2.drawMarker(
+            output, (center_x, center_y), (0, 0, 255), cv2.MARKER_CROSS, 22, 3
         )
-        cv2.putText(
-            output,
-            "CONF:%.2f" % confidence,
-            (5, frame_height - 6),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.40,
-            (0, 255, 0),
-            1,
-        )
-    else:
-        cv2.putText(
-            output,
-            "center=(%d,%d) offset=(%+d,%+d) conf=%.2f"
-            % (center_x, center_y, dx, dy, confidence),
-            (10, frame_height - 15),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (0, 255, 0),
-            2,
-        )
+        if frame_width <= 400:
+            cv2.putText(
+                output,
+                "C:(%d,%d) D:(%+d,%+d)" % (center_x, center_y, dx, dy),
+                (5, frame_height - 22),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.43,
+                (0, 255, 0),
+                1,
+            )
+            cv2.putText(
+                output,
+                "CONF:%.2f" % confidence,
+                (5, frame_height - 6),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.40,
+                (0, 255, 0),
+                1,
+            )
+        else:
+            cv2.putText(
+                output,
+                "center=(%d,%d) offset=(%+d,%+d) conf=%.2f"
+                % (center_x, center_y, dx, dy, confidence),
+                (10, frame_height - 15),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (0, 255, 0),
+                2,
+            )
     return (center_x, center_y), (dx, dy)
 
 
-def process_search_frame(frame_bgr, ocr, tracker, fps):
-    output = frame_bgr.copy()
+def process_search_frame(maix_img, frame_bgr, detector, tracker, fps, render):
+    output = frame_bgr.copy() if render else None
     frame_height, frame_width = frame_bgr.shape[:2]
-    angle = tracker.next_ocr_rotation()
-    detections = detect_digits_at_rotation(frame_bgr, ocr, angle)
+    detections, saw_low_confidence_target = detect_target_digits(
+        maix_img, detector
+    )
     target = choose_target(detections, TARGET_NUMBER)
     draw_digit_boxes(output, detections, target)
 
     if target is None:
+        if saw_low_confidence_target:
+            status = "TARGET_LOW_CONFIDENCE"
+            reason = "target_low_confidence"
+        else:
+            status = "TARGET_NOT_FOUND"
+            reason = "target_not_found"
         _draw_header(output, tracker, fps)
-        cv2.putText(
-            output,
-            "OCR_NOT_FOUND",
-            (10, 75),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            (0, 0, 255),
-            2,
-        )
-        return output, _result(
-            False, tracker, fps, reason="ocr_not_found", ocr_rotation=angle
-        )
+        if output is not None:
+            cv2.putText(
+                output,
+                status,
+                (10, 75),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (0, 0, 255),
+                2,
+            )
+        return output, _result(False, tracker, fps, reason=reason)
 
     x0, y0, x1, y1 = build_dynamic_roi(
-        target, detections, frame_width, frame_height
+        target, [target], frame_width, frame_height
     )
     roi = frame_bgr[y0:y1, x0:x1]
     _, _, _, processed = preprocess_roi(roi)
@@ -553,28 +529,31 @@ def process_search_frame(frame_bgr, ocr, tracker, fps):
         digit_height=target["height"],
     )
 
-    cv2.rectangle(output, (x0, y0), (x1 - 1, y1 - 1), (255, 0, 255), 2)
+    if output is not None and SHOW_ROI_BOX:
+        cv2.rectangle(output, (x0, y0), (x1 - 1, y1 - 1), (255, 0, 255), 2)
     digit_center = (
         int(round(target["center"][0])),
         int(round(target["center"][1])),
     )
-    cv2.drawMarker(
-        output, digit_center, (0, 255, 255), cv2.MARKER_CROSS, 14, 2
-    )
-    if SHOW_BINARY_PREVIEW:
+    if output is not None:
+        cv2.drawMarker(
+            output, digit_center, (0, 255, 255), cv2.MARKER_CROSS, 14, 2
+        )
+    if output is not None and SHOW_BINARY_PREVIEW:
         draw_binary_preview(output, processed)
 
     if contour is None:
         _draw_header(output, tracker, fps)
-        cv2.putText(
-            output,
-            "RING_NOT_FOUND",
-            (10, 75),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            (0, 0, 255),
-            2,
-        )
+        if output is not None:
+            cv2.putText(
+                output,
+                "RING_NOT_FOUND",
+                (10, 75),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (0, 0, 255),
+                2,
+            )
         return output, _result(
             False,
             tracker,
@@ -582,7 +561,7 @@ def process_search_frame(frame_bgr, ocr, tracker, fps):
             reason="ring_not_found",
             number=TARGET_NUMBER,
             digit_center=digit_center,
-            ocr_rotation=angle,
+            digit_score=target["score"],
         )
 
     center_global = (local_center[0] + x0, local_center[1] + y0)
@@ -592,7 +571,7 @@ def process_search_frame(frame_bgr, ocr, tracker, fps):
         diameter,
         target["center"],
         target["height"],
-        angle,
+        target["score"],
     )
     center, offset = _draw_found(
         output,
@@ -603,15 +582,16 @@ def process_search_frame(frame_bgr, ocr, tracker, fps):
         frame_height,
     )
     _draw_header(output, tracker, fps)
-    cv2.putText(
-        output,
-        "LOCKED",
-        (10, 75),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.65,
-        (0, 255, 0),
-        2,
-    )
+    if output is not None:
+        cv2.putText(
+            output,
+            "LOCKED",
+            (10, 75),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (0, 255, 0),
+            2,
+        )
     return output, _result(
         True,
         tracker,
@@ -620,44 +600,66 @@ def process_search_frame(frame_bgr, ocr, tracker, fps):
         offset=offset,
         number=TARGET_NUMBER,
         confidence=confidence,
-        ocr_rotation=angle,
+        digit_score=target["score"],
         event="locked",
     )
 
 
-def process_tracking_frame(frame_bgr, tracker, fps):
-    output = frame_bgr.copy()
-    frame_height, frame_width = frame_bgr.shape[:2]
+def process_tracking_frame(maix_img, frame_bgr, tracker, fps, render):
+    output = frame_bgr.copy() if render else None
+    frame_width = maix_img.width()
+    frame_height = maix_img.height()
     x0, y0, x1, y1 = build_tracking_roi(
         tracker.center,
         tracker.current_diameter,
         frame_width,
         frame_height,
     )
-    roi = frame_bgr[y0:y1, x0:x1]
+    roi_img = maix_img.crop(x0, y0, x1 - x0, y1 - y0)
+    roi_width = x1 - x0
+    roi_height = y1 - y0
+    processing_scale = min(
+        1.0,
+        float(TRACK_MAX_PROCESSING_SIDE) / max(roi_width, roi_height),
+    )
+    processing_width = max(1, int(round(roi_width * processing_scale)))
+    processing_height = max(1, int(round(roi_height * processing_scale)))
+    if processing_scale < 1.0:
+        roi_img = roi_img.resize(processing_width, processing_height)
+
+    # Use the actual rounded resize ratios for exact coordinate restoration.
+    scale_x = float(processing_width) / roi_width
+    scale_y = float(processing_height) / roi_height
+    diameter_scale = 0.5 * (scale_x + scale_y)
+    roi = image.image2cv(roi_img, ensure_bgr=True, copy=False)
     _, _, _, processed = preprocess_roi(roi)
 
     predicted_digit = (
         tracker.center[0] + tracker.digit_offset[0],
         tracker.center[1] + tracker.digit_offset[1],
     )
-    predicted_local = (predicted_digit[0] - x0, predicted_digit[1] - y0)
+    predicted_local = (
+        (predicted_digit[0] - x0) * scale_x,
+        (predicted_digit[1] - y0) * scale_y,
+    )
     contour, local_center, diameter, confidence = find_ring_contour(
         processed,
         predicted_local,
-        reference_diameter=tracker.locked_diameter,
+        reference_diameter=tracker.locked_diameter * diameter_scale,
     )
 
-    cv2.rectangle(output, (x0, y0), (x1 - 1, y1 - 1), (255, 0, 255), 2)
-    cv2.drawMarker(
-        output,
-        (int(round(predicted_digit[0])), int(round(predicted_digit[1]))),
-        (0, 255, 255),
-        cv2.MARKER_CROSS,
-        14,
-        2,
-    )
-    if SHOW_BINARY_PREVIEW:
+    if output is not None and SHOW_ROI_BOX:
+        cv2.rectangle(output, (x0, y0), (x1 - 1, y1 - 1), (255, 0, 255), 2)
+    if output is not None:
+        cv2.drawMarker(
+            output,
+            (int(round(predicted_digit[0])), int(round(predicted_digit[1]))),
+            (0, 255, 255),
+            cv2.MARKER_CROSS,
+            14,
+            2,
+        )
+    if output is not None and SHOW_BINARY_PREVIEW:
         draw_binary_preview(output, processed)
 
     if contour is None:
@@ -666,27 +668,34 @@ def process_tracking_frame(frame_bgr, tracker, fps):
         if lost_count >= TRACK_LOST_FRAMES:
             tracker.reset()
             event = "lost_reacquire"
-            status = "LOST - RESTART OCR"
+            status = "LOST - RESTART YOLO"
         else:
             event = None
             status = "TRACK_MISS %d/%d" % (lost_count, TRACK_LOST_FRAMES)
 
         _draw_header(output, tracker, fps)
-        cv2.putText(
-            output,
-            status,
-            (10, 75),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            (0, 0, 255),
-            2,
-        )
+        if output is not None:
+            cv2.putText(
+                output,
+                status,
+                (10, 75),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (0, 0, 255),
+                2,
+            )
         extra = {"reason": "ring_not_found", "lost_frames": lost_count}
         if event is not None:
             extra["event"] = event
         return output, _result(False, tracker, fps, **extra)
 
     tracker.lost_frames = 0
+    local_center = (local_center[0] / scale_x, local_center[1] / scale_y)
+    diameter /= diameter_scale
+    contour = contour.astype(np.float32)
+    contour[:, :, 0] /= scale_x
+    contour[:, :, 1] /= scale_y
+    contour = np.round(contour).astype(np.int32)
     tracker.center = (local_center[0] + x0, local_center[1] + y0)
     # Smooth ROI sizing only; the reported centre remains the current measurement.
     tracker.current_diameter = 0.8 * tracker.current_diameter + 0.2 * diameter
@@ -700,15 +709,16 @@ def process_tracking_frame(frame_bgr, tracker, fps):
         frame_height,
     )
     _draw_header(output, tracker, fps)
-    cv2.putText(
-        output,
-        "TRACKING",
-        (10, 75),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.65,
-        (0, 255, 0),
-        2,
-    )
+    if output is not None:
+        cv2.putText(
+            output,
+            "TRACKING",
+            (10, 75),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (0, 255, 0),
+            2,
+        )
     return output, _result(
         True,
         tracker,
@@ -717,19 +727,27 @@ def process_tracking_frame(frame_bgr, tracker, fps):
         offset=offset,
         number=TARGET_NUMBER,
         confidence=confidence,
-        ocr_rotation=tracker.ocr_rotation,
+        digit_score=tracker.digit_score,
     )
 
 
-def process_frame(frame_bgr, ocr, tracker, fps):
-    if tracker.mode == SEARCH_OCR:
-        return process_search_frame(frame_bgr, ocr, tracker, fps)
-    return process_tracking_frame(frame_bgr, tracker, fps)
+def process_frame(maix_img, frame_bgr, detector, tracker, fps, render):
+    if tracker.mode == SEARCH_YOLO:
+        return process_search_frame(
+            maix_img, frame_bgr, detector, tracker, fps, render
+        )
+    return process_tracking_frame(maix_img, frame_bgr, tracker, fps, render)
 
 
 def main():
     _validate_config()
-    ocr = nn.PP_OCR(OCR_MODEL)
+    detector = nn.YOLOv8(model=YOLO_MODEL, dual_buff=YOLO_DUAL_BUFFER)
+    labels = {str(label).strip() for label in detector.labels}
+    missing_labels = {"1", "2", "3"} - labels
+    if missing_labels:
+        raise ValueError(
+            "YOLO model labels missing: %s" % sorted(missing_labels)
+        )
     cam = camera.Camera(CAM_WIDTH, CAM_HEIGHT)
     disp = display.Display()
     tracker = RingTrackingState()
@@ -745,12 +763,21 @@ def main():
         instant_fps = 1.0 / elapsed
         fps = instant_fps if fps == 0.0 else 0.90 * fps + 0.10 * instant_fps
 
-        frame_bgr = image.image2cv(maix_img, ensure_bgr=True, copy=False)
-        debug_frame, result = process_frame(frame_bgr, ocr, tracker, fps)
+        render = frame_count % DISPLAY_INTERVAL == 0
+        need_full_frame = tracker.mode == SEARCH_YOLO or render
+        frame_bgr = None
+        if need_full_frame:
+            frame_bgr = image.image2cv(
+                maix_img, ensure_bgr=True, copy=False
+            )
+        debug_frame, result = process_frame(
+            maix_img, frame_bgr, detector, tracker, fps, render
+        )
         frame_count += 1
         if result.get("event") is not None or frame_count % DEBUG_PRINT_INTERVAL == 0:
             print(result)
-        disp.show(image.cv2image(debug_frame))
+        if render and debug_frame is not None:
+            disp.show(image.cv2image(debug_frame))
 
 
 if __name__ == "__main__":
