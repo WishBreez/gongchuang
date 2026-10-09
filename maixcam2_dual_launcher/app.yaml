@@ -1,0 +1,28 @@
+id: dual_locator
+name: Dual Locator
+version: 1.0.31
+author: local
+desc: Touch menu for rings, disk, stacking and home calibration
+icon: ''
+files:
+  - numbered_ring\dl_lib\libcrypto.so.3
+  - numbered_ring\dl_lib\libdatachannel.so
+  - numbered_ring\dl_lib\libms_asr_ax630c.so
+  - numbered_ring\dl_lib\libssl.so.3
+  - numbered_ring\numbered_ring_cpp
+  - tests\test_camera_calibration.py
+  - tests\test_control_protocol.py
+  - tests\test_home_mode.py
+  - tools\prepare_maixvision.ps1
+  - white_disk\dl_lib\libcrypto.so.3
+  - white_disk\dl_lib\libdatachannel.so
+  - white_disk\dl_lib\libssl.so.3
+  - white_disk\white_disk_cpp
+  - app.yaml
+  - calibrate_usb_camera.py
+  - CAMERA_CALIBRATION.md
+  - control_protocol.py
+  - GRASP_PROTOCOL_REVIEW.md
+  - main.py
+  - README.md
+  - UPPER_COMPUTER_INTEGRATION.md

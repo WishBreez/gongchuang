@@ -1,0 +1,9 @@
+/.maixpy/
+/vendor/MaixCDK/
+/maixcam2_numbered_ring_cpp/build/
+/maixcam2_numbered_ring_cpp/maixvision_project/numbered_ring_cpp
+/maixcam2_numbered_ring_cpp/maixvision_project/dl_lib/
+/maixcam2_white_disk_cpp/build/
+/maixcam2_white_disk_cpp/maixvision_project/white_disk_cpp
+/maixcam2_white_disk_cpp/maixvision_project/dl_lib/
+**/__pycache__/
