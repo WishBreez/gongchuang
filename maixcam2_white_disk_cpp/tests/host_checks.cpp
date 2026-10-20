@@ -59,16 +59,16 @@ int main(int argc,char **argv) {
     material_packet=encode_material(reported,fresh);
     assert((std::vector<uint8_t>(material_packet.begin(),material_packet.begin()+11)==std::vector<uint8_t>{
         0xA5,0x5A,0x03,0x87,0x01,0x01,0x03,0x01,0x04,0x01,0x00}));
-    // Preserve active color codes; 5 is reserved and 7 means an empty slot.
-    const std::array<const char *,6> rule_colors{{"red","yellow","blue","green","light_blue","empty"}};
-    const std::array<uint8_t,6> rule_codes{{1,2,3,4,6,7}};
+    // Competition colors 1..6; 7 is the vision protocol's empty-slot marker.
+    const std::array<const char *,7> rule_colors{{"red","yellow","blue","green","black","light_blue","empty"}};
+    const std::array<uint8_t,7> rule_codes{{1,2,3,4,5,6,7}};
     for(size_t i=0;i<rule_colors.size();++i) {
         std::array<std::optional<MaterialResult>,3> single{};
         single[0]=MaterialResult{rule_colors[i],rule_colors[i],1.f};
         const auto encoded=encode_material(single,fresh);
         assert(encoded[4]==rule_codes[i]);
     }
-    for(const char *disabled:{"black","white"}) {
+    for(const char *disabled:{"white","unknown"}) {
         std::array<std::optional<MaterialResult>,3> invalid{};
         invalid[0]=MaterialResult{disabled,disabled,1.f};
         bool rejected_color=false;
@@ -137,13 +137,26 @@ int main(int argc,char **argv) {
         return classify_material_roi(roi).color;
     };
     assert(classify_hsv(5,130,85)=="red");
+    assert(classify_hsv(175,220,180)=="red"); // Red crosses HSV's 179/0 boundary.
+    assert(classify_hsv(165,180,150)=="red");
+    cv::Mat wrap_hsv(190,220,CV_8UC3,cv::Scalar(0,0,230)),wrap_bgr;
+    cv::circle(wrap_hsv,{110,95},54,{1,220,180},cv::FILLED);
+    cv::ellipse(wrap_hsv,{110,95},{54,54},0,90,270,{179,220,180},cv::FILLED);
+    cv::cvtColor(wrap_hsv,wrap_bgr,cv::COLOR_HSV2BGR);
+    auto wrap_result=classify_material_roi(wrap_bgr);
+    assert(wrap_result.color=="red" && wrap_result.confidence>=.95f);
+    assert(wrap_result.center && cv::norm(*wrap_result.center-cv::Point2f(110,95))<1);
+    const auto original_wrap=wrap_bgr.clone();
+    classify_material_roi(wrap_bgr,150,3);
+    assert(cv::norm(wrap_bgr,original_wrap,cv::NORM_INF)==0); // Input remains read-only.
+
     assert(classify_hsv(30,75,100)=="yellow");
     assert(classify_hsv(38,75,130)=="yellow"); // Hue drift toward green.
     assert(classify_hsv(30,50,150)=="yellow"); // Pale yellow remains distinct from neutral background.
     assert(classify_hsv(30,100,60)=="yellow"); // Dim yellow.
     assert(classify_hsv(48,90,80)=="green");
     assert(classify_hsv(120,120,90)=="light_blue");
-    assert(classify_hsv(20,160,150)=="unknown"); // Red/yellow overlap stays unknown.
+    assert(classify_hsv(20,160,150)=="unknown"); // Uniform red/yellow overlap gives equal coverage.
     assert(classify_hsv(140,200,180)=="unknown"); // Outside the configured ranges.
     // A pale patch must not carve a deep false dent into a yellow material.
     cv::Mat yellow_samples(1,2,CV_8UC3),yellow_bgr;
@@ -183,7 +196,7 @@ int main(int argc,char **argv) {
     cv::Mat fast_pale;
     cv::resize(entirely_pale,fast_pale,{110,95},0,0,cv::INTER_AREA);
     assert(classify_material_roi(fast_pale,150,3).color=="unknown");
-    // A large pale material must not become the white-balance reference.
+    // A large pale material remains uncertain until it has enough yellow support.
     cv::Mat broad_pale=empty.clone();
     cv::rectangle(broad_pale,{10,30},{209,159},pale_fill,cv::FILLED);
     assert(classify_material_roi(broad_pale).color=="unknown");
@@ -263,10 +276,10 @@ int main(int argc,char **argv) {
     cv::Mat dim_white(190,220,CV_8UC3,cv::Scalar(120,120,120));
     assert(classify_material_roi(dim_white).color=="empty");
     cv::Mat map_text=empty.clone();
-    cv::putText(map_text,"MAP",{10,110},cv::FONT_HERSHEY_SIMPLEX,2,{10,10,10},7);
-    assert(classify_material_roi(map_text).color=="empty");
+    cv::putText(map_text,"MAP",{10,110},cv::FONT_HERSHEY_SIMPLEX,.7,{10,10,10},2);
+    assert(classify_material_roi(map_text).color=="empty"); // Individual letters remain below the area gate.
     cv::circle(dim_white,{110,95},54,{35,35,35},cv::FILLED);
-    assert(classify_material_roi(dim_white).color=="empty");
+    assert(classify_material_roi(dim_white).color=="black");
     const cv::Scalar sample_colors[]={{20,20,210},{190,70,30},{20,195,20},
                                       {20,205,205},{35,35,35}};
     for(const auto &color:sample_colors) {
@@ -390,16 +403,30 @@ int main(int argc,char **argv) {
     assert(material_packet[6]==7 && material_packet[7]==1);
     assert(material_packet[8]==7 && material_packet[9]==1);
 
-    // Blue and light blue can coexist; their codes must not collide.
+    // Blue, black and light blue are independent competition task colors.
     DiskStationDetector blue_pair;
     blue_pair.enter_material_stage();
     cv::Mat blue_scene(720,1280,CV_8UC3,cv::Scalar(230,230,230));
     cv::circle(blue_scene,material_centers[0],72,{190,70,30},cv::FILLED);
     cv::circle(blue_scene,material_centers[1],72,{235,190,105},cv::FILLED);
+    cv::circle(blue_scene,material_centers[2],72,{35,35,35},cv::FILLED);
     for(int i=0;i<8;++i) blue_pair.update(blue_scene);
     material_packet=encode_material(blue_pair.reported_material_results(),blue_pair.material_fresh());
     assert(material_packet[3]==0x87);
-    assert(material_packet[4]==3 && material_packet[6]==6 && material_packet[8]==7);
+    assert(material_packet[4]==3 && material_packet[6]==6 && material_packet[8]==5);
+    assert(material_packet[5]==1 && material_packet[7]==1 && material_packet[9]==1);
+    cv::Mat blue_swapped=blue_scene.clone();
+    for(int i=0;i<2;++i) cv::rectangle(blue_swapped,rois[i],{230,230,230},cv::FILLED);
+    cv::circle(blue_swapped,material_centers[0],72,{235,190,105},cv::FILLED);
+    cv::circle(blue_swapped,material_centers[1],72,{190,70,30},cv::FILLED);
+    blue_pair.set_material_frozen(true);
+    for(int i=0;i<8;++i) blue_pair.update(blue_swapped);
+    material_packet=encode_material(blue_pair.reported_material_results(),blue_pair.material_fresh());
+    assert(material_packet[4]==3 && material_packet[6]==6 && material_packet[8]==5);
+    blue_pair.set_material_frozen(false);
+    for(int i=0;i<8;++i) blue_pair.update(blue_swapped);
+    material_packet=encode_material(blue_pair.reported_material_results(),blue_pair.material_fresh());
+    assert(material_packet[4]==6 && material_packet[6]==3 && material_packet[8]==5);
 
     DiskStationDetector counting;
     counting.enter_material_stage();

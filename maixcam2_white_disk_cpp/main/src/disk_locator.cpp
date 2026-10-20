@@ -610,7 +610,7 @@ DiskEvent DiskStationDetector::update_materials(const cv::Mat &bgr) {
     for(size_t i=0;i<3;++i) {
         cv::Mat canonical;
         cv::resize(bgr(rois[i]),canonical,{85,98},0,0,cv::INTER_AREA);
-        auto observation=classify_material_roi(canonical,150,3);
+        auto observation=classify_material_roi(canonical,150,3,material_hsv_);
         for(auto &point:observation.contour) {
             point.x=point.x==0?rois[i].x:(point.x==canonical.cols-1?rois[i].br().x-1:
                 int(std::lround(rois[i].x+(point.x+.5f)*rois[i].width/canonical.cols-.5f)));
@@ -837,12 +837,9 @@ void DiskStationDetector::draw(cv::Mat &bgr) const {
             const auto &observed=material_observations_[i];
             cv::Scalar color(190,190,190);
             if(shown) {
-                if(shown->color=="red") color={0,0,255};
-                else if(shown->color=="blue") color={255,0,0};
-                else if(shown->color=="light_blue") color={235,190,105};
-                else if(shown->color=="green") color={0,255,0};
-                else if(shown->color=="yellow") color={0,255,255};
-                else if(shown->color=="empty") color={255,255,255};
+                for(const auto &spec:kMaterialColors)
+                    if(shown->color==spec.name) color={double(spec.bgr[0]),double(spec.bgr[1]),double(spec.bgr[2])};
+                if(shown->color=="empty") color={255,255,255};
             }
             cv::rectangle(bgr,rois[i],{255,255,255},5,cv::LINE_AA);
             cv::rectangle(bgr,rois[i],color,2,cv::LINE_AA);

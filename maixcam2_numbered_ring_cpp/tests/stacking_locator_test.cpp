@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <iostream>
+#include <limits>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -49,211 +50,119 @@ void check_equivalent_returns(const LocateResult &result) {
     assert(uint16_t(i16(rings,18))==telemetry_crc16(rings.data()+2,16));
     assert(uint16_t(i16(stack,18))==telemetry_crc16(stack.data()+2,16));
 }
-void check_refinement() {
-    for(bool black:{false,true}) for(bool occluded:{false,true}) {
-        StackingConfig config;config.cv_budget_ms=100;
-        StackingLocator locator(config);
-        auto image=scene(black,false,occluded);
-        auto result=locator.step(image,approximate_boxes(),3);
-        assert(result.confirmed() && result.rings.size()==3 && result.ellipse_fits<=6);
-        int corrected=0;
-        for(int i=0;i<3;++i) {
-            const auto &ring=result.rings[i];
-            const double error=cv::norm(ring.center-cv::Point2f(260+380*i,345+5*i));
-            std::cout<<"refinement black="<<black<<" occluded="<<occluded<<" station="<<i
-                     <<" corrected="<<(ring.model.num_rings>0)<<" error="<<error<<std::endl;
-            if(ring.model.num_rings>0) {++corrected;assert(error<5);}
-            else assert(ring.center==ring.box.center);
-        }
-        assert(corrected>=2);
-    }
-}
-void check_current_fallback_and_wire() {
-    cv::Mat blank(720,1280,CV_8UC3,cv::Scalar(240,240,240));
+void check_current_yolo_only() {
     StackingLocator locator;
-    auto boxes=approximate_boxes();
-    for(int frame=0;frame<12;++frame) {
-        auto moved=boxes;
-        for(auto &box:moved) {box=make_detection(box.box.x+frame*9,box.box.y+frame*3,
-                                               box.box.width,box.box.height,box.score);}
-        auto result=locator.step(blank,moved,3);
-        assert(result.confirmed() && result.rings.size()==3 && result.ellipse_fits<=6);
-        for(int i=0;i<3;++i) {assert(result.rings[i].center==moved[i].center);assert(result.rings[i].model.num_rings==0);}
-        auto packet=encode_ring_telemetry(result,kModeStackingRings);
-        assert(packet.size()==20 && packet[2]==kModeStackingRings && packet[3]==0x83);
+    const auto boxes=approximate_boxes();
+    for(bool black:{false,true}) for(bool ellipse:{false,true})
+        for(bool occluded:{false,true}) for(bool dashed:{false,true}) {
+            auto result=locator.step(scene(black,ellipse,occluded,dashed),boxes,3);
+            assert(result.confirmed() && result.rings.size()==3);
+            assert(result.roi_attempts==0 && result.ellipse_fits==0 && result.preprocess_ms==0);
+            for(int i=0;i<3;++i) {
+                assert(result.rings[i].center==boxes[i].center);
+                assert(result.rings[i].model.center==boxes[i].center);
+                assert(result.rings[i].model.num_rings==0 && !result.rings[i].model.outline);
+            }
+        }
+}
+
+void check_current_motion_and_wire() {
+    StackingLocator locator;
+    auto original=approximate_boxes();
+    auto printed=scene();
+    cv::Mat blank(720,1280,CV_8UC3,cv::Scalar(240,240,240));
+    for(int f=0;f<24;++f) {
+        auto moved=original;
+        const float dx=(f%7)*17.25f,dy=(f%4)*9.75f;
+        for(auto &box:moved)
+            box=make_detection(box.box.x+dx,box.box.y+dy,box.box.width,box.box.height,box.score);
+        auto result=locator.step(f%2?blank:printed,moved,3);
+        assert(result.confirmed() && result.rings.size()==3);
         check_equivalent_returns(result);
+        const auto packet=encode_ring_telemetry(result,kModeStackingRings);
+        assert(packet[3]==0x83 && i16(packet,16)!=kInvalidYaw);
         for(int i=0;i<3;++i) {
+            assert(result.rings[i].center==moved[i].center);
             assert(i16(packet,4+i*4)==std::lround(moved[i].center.x));
             assert(i16(packet,6+i*4)==std::lround(moved[i].center.y));
         }
-        assert(i16(packet,16)!=kInvalidYaw);
-        assert(uint16_t(i16(packet,18))==telemetry_crc16(packet.data()+2,16));
     }
-    boxes.resize(2);
-    auto two=locator.step(blank,boxes,2);
-    assert(!two.confirmed() && two.rings.size()==2);
-    auto packet=encode_ring_telemetry(two,kModeStackingRings);
-    check_equivalent_returns(two);
-    assert(packet[3]==2 && i16(packet,12)==kInvalidCoordinate && i16(packet,14)==kInvalidCoordinate);
-    assert(i16(packet,16)==kInvalidYaw);
-    auto empty=locator.step(blank,{},0);
-    assert(empty.rings.empty() && !empty.confirmed());
-    packet=encode_ring_telemetry(empty,kModeStackingRings);
-    check_equivalent_returns(empty);
-    assert(packet[3]==0 && i16(packet,4)==kInvalidCoordinate);
-    auto restored=locator.step(blank,approximate_boxes(),3);
-    assert(restored.confirmed());
 }
-void check_budget_and_selection() {
-    StackingConfig config;config.cv_budget_ms=0;
-    StackingLocator locator(config);
+
+void check_missing_and_reacquisition() {
+    StackingLocator locator;
+    cv::Mat blank(720,1280,CV_8UC3,cv::Scalar(240,240,240));
+    const auto original=approximate_boxes();
+    for(int count:{3,2,1,0,3}) {
+        auto boxes=original;boxes.resize(count);
+        auto result=locator.step(blank,boxes,count);
+        assert(result.rings.size()==size_t(count) && result.confirmed()==(count==3));
+        check_equivalent_returns(result);
+        const auto packet=encode_ring_telemetry(result,kModeStackingRings);
+        assert(packet[3]==(count==3?0x83:count));
+        for(int i=0;i<3;++i) {
+            if(i<count) {
+                assert(result.rings[i].center==boxes[i].center);
+                assert(i16(packet,4+i*4)==std::lround(boxes[i].center.x));
+                assert(i16(packet,6+i*4)==std::lround(boxes[i].center.y));
+            } else {
+                assert(i16(packet,4+i*4)==kInvalidCoordinate);
+                assert(i16(packet,6+i*4)==kInvalidCoordinate);
+            }
+        }
+        assert(count==3 || i16(packet,16)==kInvalidYaw);
+    }
+}
+
+void check_station_selection() {
+    StackingLocator locator;
     auto boxes=approximate_boxes();
-    boxes.push_back(make_detection(500,80,230,230,.8f)); // Distractor outside the station row.
-    boxes.push_back(boxes[0]); // Duplicate cannot become an extra station.
+    boxes.push_back(make_detection(500,80,230,230,.8f));
+    boxes.push_back(boxes[0]);
     auto result=locator.step(scene(),boxes,5);
-    assert(result.confirmed() && result.rings.size()==3);
-    assert(result.ellipse_fits==0 && result.roi_attempts==0 && result.preprocess_ms==0);
+    assert(result.confirmed() && result.rings.size()==3 && result.raw_boxes==5);
     for(int i=0;i<3;++i) assert(result.rings[i].center==boxes[i].center);
     boxes=approximate_boxes();
     boxes[1]=make_detection(boxes[1].box.x,boxes[1].box.y+120,236,236,.9f);
     result=locator.step(scene(),boxes,3);
     assert(result.rings.size()==3 && !result.confirmed() && result.confirmation_reason=="geometry_filter");
-    auto packet=encode_ring_telemetry(result,kModeStackingRings);
+    const auto packet=encode_ring_telemetry(result,kModeStackingRings);
     check_equivalent_returns(result);
     assert(packet[3]==3 && i16(packet,16)==kInvalidYaw);
-}
-void check_occlusion_motion_and_work_limit() {
-    StackingConfig config;config.cv_budget_ms=100;
-    StackingLocator locator(config);
-    auto original=scene(false,false,true,true);
-    auto base=approximate_boxes();
-    for(int f=0;f<18;++f) {
-        const float dx=(f%7)*12-36,dy=(f%4)*8-12;
-        cv::Mat image;
-        const cv::Mat transform=(cv::Mat_<double>(2,3)<<1,0,dx,0,1,dy);
-        cv::warpAffine(original,image,transform,original.size(),cv::INTER_LINEAR,
-                       cv::BORDER_CONSTANT,cv::Scalar(240,240,240));
-        auto boxes=base;
-        for(auto &b:boxes) b=make_detection(b.box.x+dx,b.box.y+dy,b.box.width,b.box.height,b.score);
-        if(f==8) image.setTo(cv::Scalar(240,240,240));
-        auto result=locator.step(image,boxes,3);
-        assert(result.confirmed() && result.rings.size()==3 && result.ellipse_fits<=6);
-        for(int i=0;i<3;++i) {
-            assert(cv::norm(result.rings[i].center-boxes[i].center)<20);
-            if(f!=8 && result.rings[i].model.num_rings>0)
-                assert(cv::norm(result.rings[i].center-cv::Point2f(260+380*i+dx,345+5*i+dy))<8);
-        }
-    }
-}
-void check_perspective_and_roi() {
-    StackingConfig config;config.cv_budget_ms=100;
-    for(bool perspective:{false,true}) {
-        StackingLocator locator(config);
-        auto image=scene(false,perspective,true);
-        auto boxes=approximate_boxes(perspective);
-        auto result=locator.step(image,boxes,3);
-        assert(result.confirmed() && result.ellipse_fits<=6);
-        int corrected=0;
-        for(int i=0;i<3;++i) if(result.rings[i].model.num_rings>0) {
-            ++corrected;
-            assert(cv::norm(result.rings[i].center-cv::Point2f(260+380*i,345+5*i))<5);
-        }
-        assert(corrected>=2);
-    }
-    cv::Mat image(720,1280,CV_8UC3,cv::Scalar(240,240,240));
-    std::vector<Detection> boxes;
     for(int i=0;i<3;++i) {
-        const cv::Point c(260+380*i,345+5*i);
-        cv::circle(image,c,108,{25,25,25},3,cv::LINE_AA);
-        cv::circle(image,c,85,{30,30,180},cv::FILLED,cv::LINE_AA);
-        boxes.push_back(make_detection(c.x-100,c.y-100,200,200,.9f));
-    }
-    StackingLocator locator(config);
-    auto result=locator.step(image,boxes,3);
-    assert(result.confirmed() && result.ellipse_fits<=6);
-    for(int i=0;i<3;++i) {
-        std::cout<<"expanded station="<<i<<" refined="<<result.rings[i].model.num_rings<<" radius="<<result.rings[i].model.radius<<" fits="<<result.ellipse_fits<<std::endl;
-        assert(result.rings[i].model.num_rings==1);
-        assert(cv::norm(result.rings[i].center-cv::Point2f(260+380*i,345+5*i))<5);
-        assert(result.rings[i].model.radius>104);
+        assert(result.rings[i].center==boxes[i].center);
+        assert(i16(packet,4+i*4)==std::lround(boxes[i].center.x));
+        assert(i16(packet,6+i*4)==std::lround(boxes[i].center.y));
     }
 }
-void check_lighting_and_material_edges() {
-    StackingConfig config;config.cv_budget_ms=100;
-    for(bool black:{false,true}) {
-        auto image=scene(black,false,true);
-        for(int y=0;y<image.rows;++y) for(int x=0;x<image.cols;++x) {
-            auto &pixel=image.at<cv::Vec3b>(y,x);
-            for(int c=0;c<3;++c) pixel[c]=cv::saturate_cast<uint8_t>(pixel[c]*(.65f+.25f*x/image.cols));
-        }
-        cv::GaussianBlur(image,image,{3,3},.7);
-        StackingLocator locator(config);
-        auto result=locator.step(image,approximate_boxes(),3);
-        assert(result.confirmed() && result.ellipse_fits<=6);
-        for(int i=0;i<3;++i) if(result.rings[i].model.num_rings>0)
-            assert(cv::norm(result.rings[i].center-cv::Point2f(260+380*i,345+5*i))<5);
-    }
-    cv::Mat image(720,1280,CV_8UC3,cv::Scalar(240,240,240));
-    for(int x:{260,640,1020}) cv::circle(image,{x,350},108,{20,20,20},cv::FILLED);
-    StackingLocator locator(config);
-    auto result=locator.step(image,approximate_boxes(),3);
-    assert(result.confirmed());
-    for(const auto &ring:result.rings) {assert(ring.model.num_rings==0);assert(ring.center==ring.box.center);}
-}
-void check_smooth_source_transitions() {
-    StackingConfig config;config.cv_budget_ms=100;
-    StackingLocator locator(config);
-    auto image=scene();
-    auto boxes=approximate_boxes();
-    auto previous=locator.step(image,boxes,3);
-    assert(previous.confirmed());
+
+void check_input_boundaries() {
     cv::Mat blank(720,1280,CV_8UC3,cv::Scalar(240,240,240));
-    for(int f=0;f<16;++f) {
-        // A moving camera translates the current boxes 9/3 px each frame.
-        auto moved=boxes;
-        for(auto &b:moved) b=make_detection(b.box.x+(f+1)*9,b.box.y+(f+1)*3,b.box.width,b.box.height,b.score);
-        auto current=locator.step(blank,moved,3);
-        assert(current.confirmed());
-        for(int i=0;i<3;++i) {
-            assert(current.rings[i].model.num_rings==0);
-            const auto before=previous.rings[i].center-previous.rings[i].box.center;
-            const auto after=current.rings[i].center-current.rings[i].box.center;
-            assert(cv::norm(after-before)<=2.01);
-        }
-        previous=current;
+    StackingLocator locator;
+    for(float value:{std::numeric_limits<float>::quiet_NaN(),
+                     std::numeric_limits<float>::infinity(),1e30f})
+        assert(locator.step(blank,{make_detection(value,0,100,100,.9f)},1).rings.empty());
+    for(float diameter:{40.f,236.f,50000.f}) {
+        auto box=make_detection(-diameter*.5f,-diameter*.5f,diameter,diameter,.9f);
+        auto result=locator.step(blank,{box},1);
+        assert(result.rings.size()==1 && result.rings[0].center==cv::Point2f(0,0));
+        assert(result.roi_attempts==0 && result.ellipse_fits==0);
+        auto packet=encode_ring_telemetry(result,kModeStackingRings);
+        assert(packet[3]==1 && i16(packet,4)==0 && i16(packet,6)==0);
     }
-    for(const auto &r:previous.rings) assert(cv::norm(r.center-r.box.center)<.16);
-    // Re-acquisition is also blended; repeated frames converge to the fitted center.
-    auto base=locator.step(blank,boxes,3);
-    previous=base;
-    for(int f=0;f<16;++f) {
-        auto current=locator.step(image,boxes,3);
-        for(int i=0;i<3;++i) {
-            assert(cv::norm(current.rings[i].center-previous.rings[i].center)<=2.01);
-            assert(current.rings[i].model.num_rings>0);
-        }
-        previous=current;
-    }
-    for(int i=0;i<3;++i) assert(cv::norm(previous.rings[i].center-cv::Point2f(260+380*i,345+5*i))<2);
-    auto missing=locator.step(blank,{},0);
-    assert(missing.rings.empty());
-    auto fresh=locator.step(blank,boxes,3);
-    for(int i=0;i<3;++i) assert(fresh.rings[i].center==boxes[i].center);
+    bool rejected=false;
+    try { locator.step(cv::Mat(1,1280,CV_8UC3),{},0); }
+    catch(const std::invalid_argument &) { rejected=true; }
+    assert(rejected);
 }
+
 int main() {
     cv::setNumThreads(1);
-    check_refinement();
-    check_perspective_and_roi();
-    check_lighting_and_material_edges();
-    check_current_fallback_and_wire();
-    check_smooth_source_transitions();
-    check_budget_and_selection();
-    check_occlusion_motion_and_work_limit();
-    LocateResult empty;
-    assert(encode_ring_telemetry(empty)[2]==1);
-    check_equivalent_returns(empty);
-    LocateResult one;
-    Ring point;point.center={260,345};point.score=.9f;one.rings.push_back(point);
-    check_equivalent_returns(one);
-    std::cout<<"STACK bounded refinement / current YOLO fallback / motion / telemetry: OK"<<std::endl;
+    check_current_yolo_only();
+    check_current_motion_and_wire();
+    check_missing_and_reacquisition();
+    check_station_selection();
+    check_input_boundaries();
+    std::cout<<"STACK current YOLO centers / motion / missing / numbering / telemetry: OK"<<std::endl;
+    return 0;
 }

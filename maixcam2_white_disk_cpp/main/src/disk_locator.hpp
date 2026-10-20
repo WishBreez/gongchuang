@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <opencv2/core.hpp>
+#include "material_hsv.hpp"
 
 constexpr int kTargetX=640, kTargetY=360;
 
@@ -89,6 +90,7 @@ public:
     const std::array<bool,3> &material_fresh() const { return material_fresh_; }
     uint8_t material_confirmation_count() const { return material_confirmation_count_; }
     static std::array<cv::Rect,3> material_rois(cv::Size frame_size);
+    void set_material_hsv(const MaterialHsvConfig &config) { material_hsv_=config;reset_materials(); }
 
 private:
     enum class State { Idle, Acquire, Verify, Reported };
@@ -99,6 +101,7 @@ private:
     std::deque<DiskModel> history_;
     std::optional<DiskModel> previous_, display_;
     DiskSearchConfig search_config_;
+    MaterialHsvConfig material_hsv_;
     DiskDiagnostics diagnostics_;
     int missed_frames_=0;
     int tracking_frames_=0;
@@ -119,4 +122,12 @@ private:
     std::optional<DiskModel> detect(const cv::Mat &bgr);
 };
 
-MaterialResult classify_material_roi(const cv::Mat &bgr,double min_area=600,int morphology_size=7);
+struct MaterialPreview {
+    cv::Mat corrected,mask;
+    unsigned conflict_colors=0;
+};
+MaterialPreview preview_material_color(const cv::Mat &bgr,const MaterialHsvConfig &config,int color,
+                                      double min_area=150,int morphology_size=3);
+MaterialResult classify_material_roi(const cv::Mat &bgr,double min_area=600,int morphology_size=7,
+                                    const MaterialHsvConfig &config={},
+                                    MaterialPreview *preview=nullptr,int preview_family=0);

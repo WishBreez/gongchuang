@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import cv2
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "maixcam2_numbered_ring_cpp" / "tests" / "reference"))
 import maixcam2_numbered_ring as baseline  # noqa: E402
 
 

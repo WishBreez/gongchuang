@@ -2,11 +2,23 @@
 #include <cassert>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
 int main(int argc,char **argv) {
     cv::Mat image(720,1280,CV_8UC3,cv::Scalar(245,245,245));
+    for(float value:{std::numeric_limits<float>::quiet_NaN(),
+                     std::numeric_limits<float>::infinity(),1e30f}) {
+        const auto invalid=make_detection(value,0,100,100,.9f);
+        FitStats stats;
+        assert(!fit_ring_center(image,invalid,stats));
+        assert(distinct_boxes({invalid}).empty());
+    }
+    for(auto center:{cv::Point2f(0,0),cv::Point2f(1279,0),cv::Point2f(0,719),cv::Point2f(1279,719)}) {
+        FitStats stats;
+        fit_ring_center(image,make_detection(center.x-60,center.y-60,120,120,.9f),stats);
+    }
     const cv::Point centers[3]={{230,330},{610,337},{990,342}};
     std::vector<Detection> boxes;
     for (int i=0;i<3;++i) {
@@ -43,6 +55,59 @@ int main(int argc,char **argv) {
         std::cout<<" ring"<<(i+1)<<"="<<ring.center<<" outer="<<ring.model.outline_radius;
     }
     std::cout<<"\n";
+
+    // Tracking measures the new image; it never promotes a stored coordinate.
+    RingLocator tracker;
+    assert(!tracker.track(image));
+    assert(tracker.step(image,boxes,3).confirmed());
+    const cv::Mat transform=(cv::Mat_<double>(2,3)<<1,0,5,0,1,3);
+    cv::Mat moved;
+    cv::warpAffine(image,moved,transform,image.size(),cv::INTER_LINEAR,
+                   cv::BORDER_CONSTANT,cv::Scalar(245,245,245));
+    auto tracked=tracker.track(moved);
+    assert(tracked && tracked->confirmed() && tracked->local_tracking);
+    assert(tracked->raw_boxes==0 && tracked->roi_attempts==3);
+    for(int i=0;i<3;++i)
+        assert(cv::norm(tracked->rings[i].center-cv::Point2f(centers[i]+cv::Point(5,3)))<1.f);
+    auto missing=moved.clone();
+    cv::rectangle(missing,{centers[1].x-50,centers[1].y-50,120,120},
+                  cv::Scalar(245,245,245),cv::FILLED);
+    assert(!tracker.track(missing));
+    auto reacquired=tracker.step(image,boxes,3);
+    assert(reacquired.confirmed());
+    assert(!tracker.track(cv::Mat(image.size(),CV_8UC3,cv::Scalar(245,245,245))));
+    assert(tracker.step(image,boxes,3).confirmed());
+    const cv::Mat jump=(cv::Mat_<double>(2,3)<<1,0,40,0,1,0);
+    cv::warpAffine(image,moved,jump,image.size(),cv::INTER_LINEAR,
+                   cv::BORDER_CONSTANT,cv::Scalar(245,245,245));
+    assert(!tracker.track(moved));
+    std::cout<<"Current-frame tracking, missing ring, large jump and reacquisition: OK\n";
+
+    // A stable sequence alternates YOLO seeds and measured ROIs, at most one
+    // tracked image between detections. All three centers follow each image.
+    RingLocator sequence_locator;
+    int detections=0,tracking_frames=0;
+    for(int frame=0;frame<20;++frame) {
+        int dx=frame%8,dy=frame%4;
+        const cv::Mat translation=(cv::Mat_<double>(2,3)<<1,0,dx,0,1,dy);
+        cv::warpAffine(image,moved,translation,image.size(),cv::INTER_LINEAR,
+                       cv::BORDER_CONSTANT,cv::Scalar(245,245,245));
+        std::optional<LocateResult> current;
+        if(frame%2) current=sequence_locator.track(moved);
+        if(current) ++tracking_frames;
+        else {
+            std::vector<Detection> seeds;
+            for(const auto &box:boxes)
+                seeds.push_back(make_detection(box.box.x+dx,box.box.y+dy,
+                                               box.box.width,box.box.height,box.score));
+            current=sequence_locator.step(moved,seeds,3);++detections;
+        }
+        assert(current->confirmed());
+        for(int i=0;i<3;++i)
+            assert(cv::norm(current->rings[i].center-cv::Point2f(centers[i]+cv::Point(dx,dy)))<1.f);
+    }
+    assert(detections==10 && tracking_frames==10);
+    std::cout<<"20-frame moving sequence: detections="<<detections<<" tracked="<<tracking_frames<<"\n";
 
     Ring fake=result.rings[result.numbered[2]];
     fake.diameter*=2;
@@ -121,6 +186,24 @@ int main(int argc,char **argv) {
                 cv::Scalar(15,15,15),2,cv::LINE_AA);
     FitStats ellipse_stats;
     assert(!fit_ring_center(ellipse_image,make_detection(555,275,110,110,.9f),ellipse_stats));
+
+    // Compare against known fractional centers, independent of either fitter.
+    int fractional_valid=0;
+    for(int i=0;i<24;++i) {
+        cv::Point2f truth(120+(i%4)*.25f,120+(i/4)*.125f);
+        cv::Mat fractional(240,240,CV_8UC3,cv::Scalar(235,235,235));
+        for(int radius:{45,38,30,23})
+            cv::circle(fractional,{cvRound(truth.x*16),cvRound(truth.y*16)},radius*16,
+                       {30,30,30},2,cv::LINE_AA,4);
+        if(i>=12) cv::GaussianBlur(fractional,fractional,{3,3},.6);
+        FitStats stats;
+        auto fitted=fit_ring_center(fractional,make_detection(70,70,100,100,.9f),stats);
+        if(!fitted) continue;
+        ++fractional_valid;
+        assert(cv::norm(fitted->center-truth)<.15f);
+    }
+    assert(fractional_valid>=23);
+    std::cout<<"Fractional center accuracy: "<<fractional_valid<<"/24 within 0.15 pixels\n";
 
     // Broken outer stroke is found from a concentric inner ellipse.
     cv::Mat dashed(240,240,CV_8UC3,cv::Scalar(245,245,245));

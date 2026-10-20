@@ -1,4 +1,4 @@
-"""MaixCAM2 touch menu for rings, disk, stacking and home modes."""
+"""MaixCAM2 run modes with separate HSV and field-threshold tools."""
 
 import gc
 import os
@@ -19,6 +19,8 @@ CAMERA = "/dev/video0"
 MODEL = "/root/models/model_9238.mud"
 SERIAL_PORT = "/dev/ttyS4"  # MaixCAM2 UART4: A21 TX, A22 RX.
 SERIAL_BAUD = 115200
+MATERIAL_HSV = "/root/dual_locator/material_hsv.json"
+EDGE_CONFIG = "/root/dual_locator/edge_alignment.json"
 stop_requested = False
 
 
@@ -29,8 +31,7 @@ def command_for(choice, start_stage="aligning"):
                    "--model", MODEL, "--roi-workers", "1",
                    "--display-interval", "3"]
         if choice == 3:
-            command.extend(["--stacking", "--stack-radius-min", "24",
-                            "--stack-radius-max", "220"])
+            command.append("--stacking")
     else:
         folder = PROJECT / "white_disk"
         command = [str(folder / "white_disk_cpp"), "--camera", CAMERA,
@@ -40,7 +41,15 @@ def command_for(choice, start_stage="aligning"):
     if choice == 4:
         command = [str(folder / "white_disk_cpp"), "--home", "--camera", CAMERA,
                    "--display-interval", "3"]
-    if SERIAL_PORT:
+    if choice == 7:
+        command = [str(folder / "white_disk_cpp"), "--hsv-calibrate", "--camera", CAMERA]
+    if choice in (5, 6):
+        command = [str(folder / "white_disk_cpp"),
+                   "--edge-align" if choice == 5 else "--edge-calibrate",
+                   "--edge-config", EDGE_CONFIG, "--camera", CAMERA]
+    if choice in (2, 7):
+        command.extend(["--material-hsv", MATERIAL_HSV])
+    if SERIAL_PORT and choice not in (6, 7):
         command.extend(["--serial-port", SERIAL_PORT,
                         "--serial-baud", str(SERIAL_BAUD)])
     binary = Path(command[0])
@@ -62,24 +71,34 @@ def show_menu(screen, image):
     top = max(24, height // 8)
     gap = max(12, width // 24)
     button_width = (width - 2 * margin - gap) // 2
-    button_height = (height - top - margin - gap) // 2
+    button_height = (height - top - margin - 2 * gap) // 3
     buttons = []
     for index, (number, label, color) in enumerate((
         (1, "RINGS", image.Color.from_rgb(27, 105, 190)),
         (2, "DISK", image.Color.from_rgb(25, 143, 119)),
         (3, "STACK", image.Color.from_rgb(156, 94, 35)),
         (4, "HOME", image.Color.from_rgb(66, 78, 180)),
+        (5, "ALIGN", image.Color.from_rgb(99, 83, 43)),
     )):
         x = margin + (index % 2) * (button_width + gap)
         y = top + (index // 2) * (button_height + gap)
-        canvas.draw_rect(x, y, button_width, button_height, color, -1)
+        box_width = width - 2 * margin if number == 5 else button_width
+        canvas.draw_rect(x, y, box_width, button_height, color, -1)
         number_scale = max(4, min(width, height) // 65)
-        canvas.draw_string(x + button_width // 3,
+        canvas.draw_string(x + box_width // 3,
                            y + button_height // 4,
                            str(number), white, scale=number_scale)
         canvas.draw_string(x + 20, y + button_height - 30,
                            label, white, scale=1.5)
-        buttons.append((x, y, button_width, button_height, number))
+        buttons.append((x, y, box_width, button_height, number))
+    hsv_box = (width - margin - 110, 8, 110, top - 16)
+    canvas.draw_rect(*hsv_box, image.Color.from_rgb(92, 74, 131), -1)
+    canvas.draw_string(hsv_box[0] + 10, hsv_box[1] + 8, "7 HSV", white, scale=1.5)
+    buttons.append((*hsv_box, 7))
+    edge_box = (width - margin - 230, 8, 110, top - 16)
+    canvas.draw_rect(*edge_box, image.Color.from_rgb(99, 83, 43), -1)
+    canvas.draw_string(edge_box[0] + 10, edge_box[1] + 8, "6 EDGE", white, scale=1.5)
+    buttons.append((*edge_box, 6))
     screen.show(canvas)
     return buttons
 
@@ -88,6 +107,7 @@ def choose(control_fd=None):
     # This function runs only in the short-lived menu process. The supervisor
     # never imports MaixPy, so it cannot keep the VO display device open.
     from maix import app, display, image, touchscreen
+    release_default_comm_listener()
     from maix.peripheral import key
 
     screen = display.Display()
@@ -126,11 +146,21 @@ def request_stop(_signum, _frame):
     stop_requested = True
 
 
+def release_default_comm_listener():
+    # Importing MaixPy starts its UART4 reader. Our POSIX UART reader does not
+    # trigger the SDK's automatic handoff, so release it in each Python process.
+    # Keep the supervisor free of MaixPy imports and display resources.
+    loaded_maix = sys.modules.get("maix")
+    if loaded_maix is not None:
+        loaded_maix.comm.rm_default_comm_listener()
+
+
 def configure_serial_pins():
     if SERIAL_PORT != "/dev/ttyS4":
         return
     # Configure in a short-lived process before opening UART and the menu.
     from maix import err
+    release_default_comm_listener()
     from maix.peripheral import pinmap
 
     for pin, function in (("A21", "UART4_TX"), ("A22", "UART4_RX")):
@@ -231,7 +261,7 @@ class Launcher:
             return
         self.stop_child()
         stage = "material" if target == 3 else "aligning"
-        choice = 4 if target == 7 else (3 if target == 6 else (1 if target == 1 else 2))
+        choice = 5 if target == 8 else (4 if target == 7 else (3 if target == 6 else (1 if target == 1 else 2)))
         command, environment = command_for(choice, stage)
         child_control = None
         extra = {}
@@ -248,7 +278,7 @@ class Launcher:
         finally:
             if child_control is not None:
                 child_control.close()
-        self.role = "home" if target == 7 else ("stack" if target == 6 else ("rings" if target == 1 else "disk"))
+        self.role = "edge" if target == 8 else ("home" if target == 7 else ("stack" if target == 6 else ("rings" if target == 1 else "disk")))
         self.target = target
         print("Starting:", " ".join(command), flush=True)
 
@@ -260,18 +290,30 @@ class Launcher:
         if result is None:
             return True
         role = self.role
+        target = self.target
         self.stop_child()
         if role == "menu":
-            if result in (11, 12, 13, 14):
-                self.select({11: 1, 12: 2, 13: 6, 14: 7}[result])
+            if result in (16, 17):
+                command, environment = command_for(result - 10)
+                self.child = subprocess.Popen(command, cwd=str(Path(command[0]).parent), env=environment)
+                self.role, self.target = ("hsv" if result == 17 else "edge_tune"), None
+                print("Starting calibration:", self.role, flush=True)
+                return True
+            if result in (11, 12, 13, 14, 15):
+                self.select({11: 1, 12: 2, 13: 6, 14: 7, 15: 8}[result])
                 return True
             return False
-        print("Program exited:", result, flush=True)
+        reason = signal.strsignal(-result) if result < 0 else ("exit flag" if result == 0 else "error")
+        target_label = "unknown" if target is None else "0x%02X" % target
+        print("Program exited:", result, "mode=", role, "target=" + target_label,
+              "reason=", reason, flush=True)
         self.start_menu()
         return True
 
 
 def main():
+    # MaixVision or another runner may have imported MaixPy before this entry.
+    release_default_comm_listener()
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
     launcher = Launcher()
@@ -289,6 +331,9 @@ def main():
                         serial.acknowledge(target, 1)
                         continue
                     try:
+                        if target != launcher.target:
+                            print("Mode command: target=0x%02X from=0x%02X" %
+                                  (target, launcher.target if launcher.target is not None else 0), flush=True)
                         launcher.select(target)
                         serial.acknowledge(target, 0, launcher.last_control_snapshot)
                     except MaterialControlError as exc:

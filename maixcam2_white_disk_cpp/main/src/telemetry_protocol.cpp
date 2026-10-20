@@ -10,8 +10,8 @@ void append_u16(std::vector<uint8_t> &out,uint16_t value) {
     out.push_back(static_cast<uint8_t>(value>>8));
 }
 uint8_t color_code(const std::string &color) {
-    const std::array<const char *,7> names{{"red","yellow","blue","green","","light_blue","empty"}};
-    for(size_t i=0;i<names.size();++i) if(names[i][0] && color==names[i]) return static_cast<uint8_t>(i+1);
+    if(color=="empty") return 7;
+    for(const auto &spec:kMaterialColors) if(color==spec.name) return spec.code;
     throw std::invalid_argument("unsupported material color");
 }
 }
@@ -97,6 +97,23 @@ std::vector<uint8_t> encode_home_telemetry(std::optional<cv::Point2f> point) {
         dx=x-640;dy=y-360;
     }
     for(auto value:{x,y,dx,dy}) append_u16(out,static_cast<uint16_t>(value));
+    append_u16(out,telemetry_crc16(out.data()+2,out.size()-2));
+    return out;
+}
+
+std::vector<uint8_t> encode_edge_telemetry(const EdgeResult &result,bool running) {
+    const bool valid=running && result.line && result.offset && result.angle;
+    std::vector<uint8_t> out{0xA5,0x5A,0x06,static_cast<uint8_t>(valid?0x81:result.line?0x01:0)};
+    auto field=[](float value) {
+        if(!std::isfinite(value) || value<=INT16_MIN || value>INT16_MAX)
+            throw std::invalid_argument("edge value outside protocol range");
+        return static_cast<int16_t>(std::lround(value));
+    };
+    const int16_t offset=valid?field(*result.offset):kInvalidOffset;
+    const int16_t turn=valid?field(*result.angle*100):kInvalidYaw;
+    const int16_t x=result.line?field(result.line->point.x):kInvalidOffset;
+    const int16_t y=result.line?field(result.line->point.y):kInvalidOffset;
+    for(auto value:{offset,turn,x,y}) append_u16(out,static_cast<uint16_t>(value));
     append_u16(out,telemetry_crc16(out.data()+2,out.size()-2));
     return out;
 }

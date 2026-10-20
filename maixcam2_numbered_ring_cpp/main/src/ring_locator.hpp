@@ -47,6 +47,7 @@ struct FitStats {
     int axis_ratio_rejections = 0;
     double preprocess_ms = 0;
     double candidates_ms = 0;
+    double refine_ms = 0;
     std::string failure;
 };
 
@@ -74,7 +75,9 @@ struct LocateResult {
     double ring_work_ms = 0;
     double preprocess_ms = 0;
     double candidates_ms = 0;
+    double refine_ms = 0;
     std::string confirmation_reason;  // Stacking confirmation diagnostics.
+    bool local_tracking = false;
     bool confirmed() const { return numbered[0] >= 0; }
     bool has_center() const { return confirmed() || middle_yolo_fallback.has_value(); }
     bool yolo_fallback() const { return middle_yolo_fallback.has_value(); }
@@ -92,7 +95,9 @@ class RingLocator {
 public:
     explicit RingLocator(int roi_workers = 1);
     LocateResult step(const cv::Mat &frame, const std::vector<Detection> &boxes, int raw_count);
+    std::optional<LocateResult> track(const cv::Mat &frame);
 private:
+    void finish(LocateResult &result);
     struct Outline {
         cv::Size2f axes;
         float angle = 0;

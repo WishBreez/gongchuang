@@ -7,6 +7,7 @@
 #include <array>
 #include <algorithm>
 #include <chrono>
+#include <csignal>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -41,10 +42,10 @@ struct Options {
     int serial_baud=115200;
     int roi_workers=1;
     int display_interval=3;
+    int yolo_interval=2;
     int save_limit=120;
     bool no_display=false;
     bool stacking=false;
-    StackingConfig stacking_config;
 };
 Options parse(int argc,char **argv) {
     Options o;
@@ -52,10 +53,10 @@ Options parse(int argc,char **argv) {
         std::string arg=argv[i];
         if (arg=="--help") {
             std::cout<<"--camera /dev/video0 --model FILE --roi-workers 1|2 "
-                        "--display-interval N --trace FILE --save-frames DIR "
+                        "--display-interval N --yolo-interval 1|2 --trace FILE --save-frames DIR "
                         "--save-limit N --replay-dir DIR --no-display "
                         "--serial-port DEVICE --serial-baud RATE "
-                        "--stacking --stack-radius-min N --stack-radius-max N\n";
+                        "--stacking\n";
             std::exit(0);
         }
         if (arg=="--stacking") { o.stacking=true; continue; }
@@ -66,21 +67,22 @@ Options parse(int argc,char **argv) {
         else if (arg=="--model") o.model=value;
         else if (arg=="--roi-workers") o.roi_workers=std::stoi(value);
         else if (arg=="--display-interval") o.display_interval=std::stoi(value);
+        else if (arg=="--yolo-interval") o.yolo_interval=std::stoi(value);
         else if (arg=="--trace") o.trace=value;
         else if (arg=="--save-frames") o.save_frames=value;
         else if (arg=="--replay-dir") o.replay_dir=value;
         else if (arg=="--serial-port") o.serial_port=value;
         else if (arg=="--serial-baud") o.serial_baud=std::stoi(value);
-        else if (arg=="--stack-radius-min") o.stacking_config.min_radius=std::stof(value);
-        else if (arg=="--stack-radius-max") o.stacking_config.max_radius=std::stof(value);
         else if (arg=="--save-limit") o.save_limit=std::stoi(value);
         else throw std::runtime_error("unknown option "+arg);
     }
     if (o.roi_workers!=1 && o.roi_workers!=2) throw std::runtime_error("roi workers must be 1 or 2");
+    if (o.yolo_interval<1 || o.yolo_interval>2) throw std::runtime_error("yolo interval must be 1 or 2");
     if (o.display_interval<1 || o.save_limit<0) throw std::runtime_error("invalid interval/limit");
     return o;
 }
-void draw(cv::Mat &frame,const LocateResult &result,double fps,bool stacking=false) {
+void draw(cv::Mat &frame,const LocateResult &result,double fps,bool stacking=false,
+          const std::vector<uint8_t> &telemetry_frame={}) {
     static const std::array<cv::Scalar,3> colors{{{0,170,0},{0,0,220},{180,0,180}}};
     const cv::Point target(kTargetX,kTargetY);
     const auto point=result.recognition_point();
@@ -119,6 +121,13 @@ void draw(cv::Mat &frame,const LocateResult &result,double fps,bool stacking=fal
     cv::putText(frame,line,{10,23},cv::FONT_HERSHEY_SIMPLEX,.55,{255,255,0},2);
     std::snprintf(line,sizeof(line),"RINGS:%d",int(result.rings.size()));
     cv::putText(frame,line,{10,46},cv::FONT_HERSHEY_SIMPLEX,.55,{255,255,0},2);
+    if(stacking) {
+        if(telemetry_frame.empty()) std::snprintf(line,sizeof(line),"STACK UART:OFF");
+        else std::snprintf(line,sizeof(line),"TX:%02X STATE:%02X CENTERS:%d/3",
+                           unsigned(telemetry_frame[2]),unsigned(telemetry_frame[3]),
+                           int(telemetry_frame[3]&0x7F));
+        cv::putText(frame,line,{10,138},cv::FONT_HERSHEY_SIMPLEX,.55,{0,255,255},2);
+    }
     if (result.has_center()) {
         auto center=result.center();
         std::snprintf(line,sizeof(line),result.yolo_fallback()?"2 YOLO:(%d,%d)":"2:(%d,%d)",center.x,center.y);
@@ -136,6 +145,7 @@ void draw(cv::Mat &frame,const LocateResult &result,double fps,bool stacking=fal
 struct Totals {
     double wait=0,convert=0,yolo=0,rings=0,post=0,display=0,age=0;
     double ring_work=0,preprocess=0,candidates=0;
+    uint64_t yolo_calls=0,tracked=0;
     uint64_t skipped=0,raw_boxes=0,rois=0,valid=0,triplets=0,fallbacks=0,fits=0,recovery=0,attempts=0,holds=0;
     std::array<uint64_t,5> failures{};
     void add_failure(const std::string &s) {
@@ -165,7 +175,7 @@ int run(int argc,char **argv) {
     std::unique_ptr<maix::display::Display> display;
     if (!options.no_display) display.reset(new maix::display::Display());
     RingLocator locator(options.roi_workers);
-    StackingLocator stacking_locator(options.stacking_config);
+    StackingLocator stacking_locator;
     std::unique_ptr<TelemetrySerial> telemetry;
     if (!options.serial_port.empty()) {
         telemetry.reset(new TelemetrySerial(options.serial_port,options.serial_baud));
@@ -184,19 +194,22 @@ int run(int argc,char **argv) {
                 "point_x,point_y,dx,dy,"
                 "left_x,left_y,middle_x,middle_y,right_x,right_y,line_angle_deg,"
                 "left_outer,middle_outer,right_outer,"
-                "wait_ms,age_ms,convert_ms,yolo_ms,ring_ms,post_ms,display_ms,skipped\n";
+                "wait_ms,age_ms,convert_ms,yolo_ms,ring_ms,post_ms,display_ms,skipped,detector_source,tracking_ms,refine_ms\n";
         boxes_trace<<"frame,index,x,y,w,h,score\n";
     }
     if (!options.save_frames.empty()) std::filesystem::create_directories(options.save_frames);
     uint64_t frame_count=0,last_sequence=0;
+    int since_yolo=options.yolo_interval;
     auto fps_start=Clock::now();
     int fps_frames=0;
     double fps=0;
     Totals total;
     auto stack_perf_start=Clock::now();
     int stack_perf_frames=0;
-    double stack_cv_ms=0,stack_yolo_ms=0,stack_display_ms=0,stack_prep_ms=0,stack_arc_ms=0;
-    uint64_t stack_fits=0,stack_refined=0,stack_box_centers=0;
+    double stack_center_ms=0,stack_yolo_ms=0,stack_display_ms=0;
+    uint64_t stack_yolo_centers=0;
+    std::array<uint64_t,4> stack_tx_counts{};
+    uint64_t stack_tx_confirmed=0;
     CaptureStats capture_prior;
     int last_diag_rings=-1,last_diag_outer=-1;
     std::string last_diag_confirmation;
@@ -226,39 +239,60 @@ int run(int argc,char **argv) {
             cv::imwrite(options.save_frames+name,packet.bgr);
         }
         int raw_count=0;
-        cv::Mat rgb;
-        cv::cvtColor(packet.bgr,rgb,cv::COLOR_BGR2RGB);
-        auto converted=Clock::now();
-        std::unique_ptr<maix::image::Image> input(maix::image::cv2image(rgb,false,false));
-        if (!input) throw std::runtime_error("image conversion failed");
-        std::unique_ptr<maix::nn::Objects> objects(detector->detect(*input,.35f,.45f));
-        if (!objects) throw std::runtime_error("YOLO detect failed");
-        auto detected=Clock::now();
-        std::vector<Detection> all_boxes;
-        for (const auto &obj:*objects) {
-            ++raw_count;
-            if (obj->w>0 && obj->h>0) {
-                all_boxes.push_back(make_detection(obj->x,obj->y,obj->w,obj->h,obj->score));
-                if (boxes_trace)
-                    boxes_trace<<(frame_count+1)<<','<<raw_count<<','<<obj->x<<','<<obj->y
-                               <<','<<obj->w<<','<<obj->h<<','<<std::setprecision(9)<<obj->score<<'\n';
+        std::optional<LocateResult> tracked;
+        const auto tracking_start=Clock::now();
+        if(!options.stacking && since_yolo<options.yolo_interval-1)
+            tracked=locator.track(packet.bgr);
+        const double tracking_ms=ms(tracking_start,Clock::now());
+        auto converted=Clock::now(),detected=converted;
+        LocateResult result;
+        if(tracked) {
+            result=std::move(*tracked);
+            ++since_yolo;
+            ++total.tracked;
+        } else {
+            cv::Mat rgb;
+            cv::cvtColor(packet.bgr,rgb,cv::COLOR_BGR2RGB);
+            converted=Clock::now();
+            std::unique_ptr<maix::image::Image> input(maix::image::cv2image(rgb,false,false));
+            if (!input) throw std::runtime_error("image conversion failed");
+            std::unique_ptr<maix::nn::Objects> objects(detector->detect(*input,.35f,.45f));
+            if (!objects) throw std::runtime_error("YOLO detect failed");
+            detected=Clock::now();
+            ++total.yolo_calls;
+            since_yolo=0;
+            std::vector<Detection> all_boxes;
+            for (const auto &obj:*objects) {
+                ++raw_count;
+                if (obj->w>0 && obj->h>0) {
+                    all_boxes.push_back(make_detection(obj->x,obj->y,obj->w,obj->h,obj->score));
+                    if (boxes_trace)
+                        boxes_trace<<(frame_count+1)<<','<<raw_count<<','<<obj->x<<','<<obj->y
+                                   <<','<<obj->w<<','<<obj->h<<','<<std::setprecision(9)<<obj->score<<'\n';
+                }
+            }
+            auto boxes=distinct_boxes(std::move(all_boxes));
+            result=options.stacking?stacking_locator.step(packet.bgr,boxes,raw_count):
+                                     locator.step(packet.bgr,boxes,raw_count);
+        }
+        auto located=Clock::now();
+        std::vector<uint8_t> telemetry_frame;
+        if (telemetry) {
+            telemetry_frame=encode_ring_telemetry(result,options.stacking?kModeStackingRings:kModeNumberedRings);
+            telemetry->send(telemetry_frame);
+            if(options.stacking) {
+                ++stack_tx_counts.at(telemetry_frame[3]&0x7F);
+                stack_tx_confirmed+=telemetry_frame[3]==0x83;
             }
         }
-        auto boxes=distinct_boxes(std::move(all_boxes));
-        LocateResult result=options.stacking?stacking_locator.step(packet.bgr,boxes,raw_count):
-                                             locator.step(packet.bgr,boxes,raw_count);
-        auto located=Clock::now();
-        if (telemetry) telemetry->send(encode_ring_telemetry(result,options.stacking?kModeStackingRings:kModeNumberedRings));
         bool render=display && frame_count%options.display_interval==0;
         auto posted=Clock::now();
         if (render) {
             // OpenCV overlays are drawn only after all measurements are complete.
-            draw(packet.bgr,result,fps,options.stacking);
+            draw(packet.bgr,result,fps,options.stacking,telemetry_frame);
             if (options.stacking) {
-                const int arcs=int(std::count_if(result.rings.begin(),result.rings.end(),
-                    [](const Ring &r){return r.model.num_rings>0;}));
                 char state[96];
-                if(result.confirmed()) std::snprintf(state,sizeof(state),"STACK ARC:%d BOX:%d",arcs,int(result.rings.size())-arcs);
+                if(result.confirmed()) std::snprintf(state,sizeof(state),"STACK YOLO:%d",int(result.rings.size()));
                 else std::snprintf(state,sizeof(state),"STACK / %s",result.confirmation_reason=="missing_boxes"?"BOX MISSING":"CHECK GEOMETRY");
                 cv::putText(packet.bgr,state,{850,23},cv::FONT_HERSHEY_SIMPLEX,.55,{0,255,255},2);
             }
@@ -273,34 +307,29 @@ int run(int argc,char **argv) {
             fps_frames=0;
             fps_start=displayed;
         }
-        const double convert_ms=ms(started,converted);
+        const double convert_ms=std::max(0.,ms(started,converted)-tracking_ms);
         const double yolo_ms=ms(converted,detected);
-        const double rings_ms=ms(detected,located);
+        const double rings_ms=ms(detected,located)+tracking_ms;
         const double post_ms=ms(located,posted);
         const double display_ms=ms(posted,displayed);
         if(options.stacking) {
             ++stack_perf_frames;
-            stack_cv_ms+=rings_ms;stack_yolo_ms+=yolo_ms;stack_display_ms+=display_ms;
-            stack_fits+=result.ellipse_fits;
-            const auto refined=std::count_if(result.rings.begin(),result.rings.end(),
-                [](const Ring &r){return r.model.num_rings>0;});
-            stack_refined+=refined;stack_box_centers+=result.rings.size()-refined;
-            stack_prep_ms+=result.preprocess_ms;stack_arc_ms+=result.candidates_ms;
+            stack_center_ms+=rings_ms;stack_yolo_ms+=yolo_ms;stack_display_ms+=display_ms;
+            stack_yolo_centers+=result.rings.size();
             const double seconds=ms(stack_perf_start,displayed)/1000.;
             if(seconds>=3) {
                 std::cout<<std::fixed<<std::setprecision(1)
                          <<"STACK perf: process_fps="<<stack_perf_frames/seconds
                          <<" yolo_ms="<<stack_yolo_ms/stack_perf_frames
-                         <<" cv_ms="<<stack_cv_ms/stack_perf_frames
-                         <<" prep_ms="<<stack_prep_ms/stack_perf_frames
-                         <<" arc_ms="<<stack_arc_ms/stack_perf_frames
+                         <<" center_ms="<<stack_center_ms/stack_perf_frames
                          <<" display_ms="<<stack_display_ms/stack_perf_frames
-                         <<" fits_per_frame="<<double(stack_fits)/stack_perf_frames
-                         <<" refined_per_frame="<<double(stack_refined)/stack_perf_frames
-                         <<" box_centers_per_frame="<<double(stack_box_centers)/stack_perf_frames
-                         <<" cv_budget_ms="<<options.stacking_config.cv_budget_ms<<std::endl;
+                         <<" yolo_centers_per_frame="<<double(stack_yolo_centers)/stack_perf_frames
+                         <<" tx_centers_0_1_2_3="<<stack_tx_counts[0]<<'/'<<stack_tx_counts[1]
+                         <<'/'<<stack_tx_counts[2]<<'/'<<stack_tx_counts[3]
+                         <<" tx_confirmed="<<stack_tx_confirmed<<std::endl;
                 stack_perf_start=displayed;stack_perf_frames=0;
-                stack_cv_ms=stack_yolo_ms=stack_display_ms=stack_prep_ms=stack_arc_ms=0;stack_fits=stack_refined=stack_box_centers=0;
+                stack_center_ms=stack_yolo_ms=stack_display_ms=0;stack_yolo_centers=0;
+                stack_tx_counts.fill(0);stack_tx_confirmed=0;
             }
         }
         total.wait+=packet.wait_ms;
@@ -335,16 +364,16 @@ int run(int argc,char **argv) {
                      <<" roi="<<result.roi_attempts<<" valid="<<result.rings.size()
                      <<" status="<<(result.confirmed()?"triplet":result.yolo_fallback()?"yolo_2_fallback":
                                     result.rings.empty()?"missing":"rings_only")
-                     <<(options.stacking?" centers=arc:":" outlines=outer:")<<outer_count
-                     <<(options.stacking?",box:":",inner:")
-                     <<result.rings.size()-outer_count<<" held="<<result.display_holds
+                     <<(options.stacking?" centers=yolo:":" outlines=outer:")<<(options.stacking?result.rings.size():outer_count)
+                     <<(options.stacking?",other:":",inner:")
+                     <<(options.stacking?size_t(0):result.rings.size()-outer_count)<<" held="<<result.display_holds
                      <<" recovery="<<result.recovery_hits<<'/'<<result.recovery_attempts
                      <<" fail=";
             if (result.roi_failures.empty()) std::cout<<"none";
             else for (size_t i=0;i<result.roi_failures.size();++i)
                 std::cout<<(i?",":"")<<result.roi_failures[i];
             if(options.stacking) std::cout<<" confirm="<<result.confirmation_reason
-                <<" arc_centers="<<outer_count<<" box_centers="<<result.rings.size()-outer_count;
+                <<" yolo_centers="<<result.rings.size();
             std::cout<<'\n';
             last_diag_confirmation=result.confirmation_reason;
             last_diag_rings=int(result.rings.size());
@@ -382,7 +411,8 @@ int run(int argc,char **argv) {
                 }
             }
             trace<<','<<packet.wait_ms<<','<<age<<','<<convert_ms<<','<<yolo_ms<<','
-                 <<rings_ms<<','<<post_ms<<','<<display_ms<<','<<packet.skipped<<'\n';
+                 <<rings_ms<<','<<post_ms<<','<<display_ms<<','<<packet.skipped<<','
+                 <<(result.local_tracking?"roi":"yolo")<<','<<tracking_ms<<','<<result.refine_ms<<'\n';
         }
         if (frame_count%100==0) {
             CaptureStats now=capture?capture->stats():CaptureStats{};
@@ -399,6 +429,7 @@ int run(int argc,char **argv) {
                      <<(now.decode_failures-capture_prior.decode_failures)<<'\n'
                      <<"rings/100: raw_boxes="<<total.raw_boxes<<" roi="<<total.rois
                      <<" valid="<<total.valid<<" triplet="<<total.triplets
+                     <<" yolo_calls="<<total.yolo_calls<<" tracked="<<total.tracked
                      <<" yolo_2_fallback="<<total.fallbacks
                      <<" fits="<<total.fits<<" recovery="<<total.recovery<<'/'<<total.attempts
                      <<" holds="<<total.holds<<" work_ms="<<total.ring_work/100
@@ -416,5 +447,9 @@ int run(int argc,char **argv) {
 int main(int argc,char **argv) {
     using namespace maix;
     maix::sys::register_default_signal_handle();
+    // Finish the current frame before destroying camera, display and model.
+    const auto stop=[](int){maix::app::set_exit_flag(true);};
+    std::signal(SIGINT,stop);
+    std::signal(SIGTERM,stop);
     CATCH_EXCEPTION_RUN_RETURN(run,-1,argc,argv);
 }

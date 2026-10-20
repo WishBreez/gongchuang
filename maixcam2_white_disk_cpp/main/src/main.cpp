@@ -1,5 +1,6 @@
 #include "disk_locator.hpp"
 #include "home_mode.hpp"
+#include "hsv_calibration.hpp"
 #include "telemetry_protocol.hpp"
 #include "telemetry_serial.hpp"
 #include "usb_capture.hpp"
@@ -11,6 +12,7 @@
 #include <limits>
 #include <unistd.h>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -31,28 +33,34 @@ using Clock=std::chrono::steady_clock;
 struct Options {
     std::string camera="/dev/video0",replay_dir,save_dir,trace,start_stage="aligning";
     std::string serial_port;
+    std::string material_hsv="material_hsv.json";
+    std::string edge_config="edge_alignment.json";
     DiskSearchConfig disk_search;
     int display_interval=3,save_limit=30,serial_baud=115200;
     int material_control_fd=-1;
-    bool no_display=false,no_key=false,home=false;
+    bool no_display=false,no_key=false,home=false,hsv_calibrate=false,edge=false,edge_running=false;
 };
 Options parse(int argc,char **argv) {
     Options o;
     for(int i=1;i<argc;++i) {
         std::string arg=argv[i];
         if(arg=="--help") {
-            std::cout<<"--home --camera DEVICE --display-interval N --start-stage waiting|aligning|material "
+            std::cout<<"--home --hsv-calibrate --material-hsv FILE --edge-calibrate --edge-align --edge-config FILE --camera DEVICE --display-interval N --start-stage waiting|aligning|material "
                         "--disk-roi X,Y,W,H --radius-min PX --radius-max PX "
                         "--replay-dir DIR --save-dir DIR --save-limit N --trace CSV "
                         "--serial-port DEVICE --serial-baud RATE --material-control-fd FD --no-display --no-key\n";
             std::exit(0);
         }
         if(arg=="--home") {o.home=true;continue;}
+        if(arg=="--hsv-calibrate") {o.hsv_calibrate=true;continue;}
+        if(arg=="--edge-calibrate" || arg=="--edge-align") {o.edge=true;o.edge_running=arg=="--edge-align";continue;}
         if(arg=="--no-display") {o.no_display=true;continue;}
         if(arg=="--no-key") {o.no_key=true;continue;}
         if(i+1>=argc) throw std::runtime_error("missing value for "+arg);
         std::string value=argv[++i];
         if(arg=="--camera") o.camera=value;
+        else if(arg=="--material-hsv") o.material_hsv=value;
+        else if(arg=="--edge-config") o.edge_config=value;
         else if(arg=="--display-interval") o.display_interval=std::stoi(value);
         else if(arg=="--replay-dir") o.replay_dir=value;
         else if(arg=="--save-dir") o.save_dir=value;
@@ -105,6 +113,17 @@ void log_event(const DiskEvent &event) {
 
 int run(int argc,char **argv) {
     Options options=parse(argc,argv);
+    if(options.edge) {
+        if(options.no_display || options.home || options.hsv_calibrate || !options.replay_dir.empty())
+            throw std::runtime_error("edge mode requires camera, display and exclusive mode");
+        return run_edge_alignment(options.camera,options.edge_config,options.serial_port,
+                                  options.serial_baud,options.no_key,options.edge_running);
+    }
+    if(options.hsv_calibrate) {
+        if(options.no_display || options.home || !options.replay_dir.empty())
+            throw std::runtime_error("HSV calibration requires camera and display");
+        return run_hsv_calibration(options.camera,options.material_hsv,options.no_key);
+    }
     if(options.home) return run_home(options.camera,options.serial_port,options.serial_baud,
                                      options.display_interval,options.no_display,options.no_key,
                                      options.replay_dir,options.trace);
@@ -126,6 +145,12 @@ int run(int argc,char **argv) {
     std::unique_ptr<maix::display::Display> display;
     if(!options.no_display) display.reset(new maix::display::Display());
     DiskStationDetector detector(options.disk_search);
+    if(options.start_stage=="material") {
+        MaterialHsvConfig material_hsv;
+        const bool custom_hsv=load_material_hsv(options.material_hsv,material_hsv);
+        detector.set_material_hsv(material_hsv);
+        std::cout<<"Material HSV: "<<(custom_hsv?options.material_hsv:"built-in defaults")<<std::endl;
+    }
     std::unique_ptr<TelemetrySerial> telemetry;
     if(!options.serial_port.empty()) {
         telemetry.reset(new TelemetrySerial(options.serial_port,options.serial_baud));
@@ -310,5 +335,9 @@ int run(int argc,char **argv) {
 int main(int argc,char **argv) {
     using namespace maix;
     maix::sys::register_default_signal_handle();
+    // SIGTERM is used by the launcher when switching any disk/material/home mode.
+    const auto stop=[](int){maix::app::set_exit_flag(true);};
+    std::signal(SIGINT,stop);
+    std::signal(SIGTERM,stop);
     CATCH_EXCEPTION_RUN_RETURN(run,-1,argc,argv);
 }

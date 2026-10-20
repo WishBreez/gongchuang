@@ -11,7 +11,7 @@ import cv2
 
 PROJECT = pathlib.Path(__file__).resolve().parents[1]
 ROOT = PROJECT.parent
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(PROJECT / "tests" / "reference"))
 import maixcam2_numbered_ring as baseline  # noqa: E402
 
 

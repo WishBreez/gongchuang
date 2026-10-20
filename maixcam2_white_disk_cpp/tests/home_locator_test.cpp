@@ -19,6 +19,7 @@ cv::Mat partial(int x=100,int y=100) {
 }
 int main(int argc,char **argv) {
     cv::setNumThreads(1);
+    std::cout<<std::unitbuf;
     HomeLocator locator;
     auto located=[&](const cv::Mat &image,cv::Point2f expected,const std::string &name,float tolerance=2) {
         const auto result=locator.detect(image);
@@ -26,13 +27,33 @@ int main(int argc,char **argv) {
         check(result.point && cv::norm(*result.point-expected)<tolerance,name);
     };
     auto absent=[&](const cv::Mat &image,const std::string &name) {check(!locator.detect(image).point,name);};
+    absent(cv::Mat(1,1280,CV_8UC3,cv::Scalar(185,182,180)),"one-row input has no floor corner");
+    absent(cv::Mat(720,1,CV_8UC3,cv::Scalar(185,182,180)),"one-column input has no floor corner");
     located(partial(),{99.5f,99.5f},"partial blue area, no red lines");
-    for(int d:{8,12,20,40}) located(partial(d,d),{d-.5f,d-.5f},"corner entering frame "+std::to_string(d));
+    HomeLocator steady;
+    cv::Point2f low(1e9f,1e9f),high(-1e9f,-1e9f);
+    for(int i=0;i<40;++i) {
+        const auto current=steady.detect(partial());
+        check(bool(current.point),"steady current-frame detection");
+        low.x=std::min(low.x,current.point->x);low.y=std::min(low.y,current.point->y);
+        high.x=std::max(high.x,current.point->x);high.y=std::max(high.y,current.point->y);
+    }
+    check(cv::norm(high-low)<.3f,"coarse-grid phase does not shake the refined point");
+    for(int d:{2,4,6,8,12,20,40}) located(partial(d,d),{d-.5f,d-.5f},"corner entering frame "+std::to_string(d));
     for(int visible:{36,40,48,64}) located(partial(1280-visible,720-visible),
         {1280-visible-.5f,720-visible-.5f},"small blue patch entering frame "+std::to_string(visible));
     for(double gain:{.45,.65,1.,1.25}) {
         cv::Mat image;partial().convertTo(image,-1,gain);
         located(image,{99.5f,99.5f},"brightness "+std::to_string(gain));
+    }
+    // Reflections desaturate blue; test actual current-image boundaries.
+    for(double reflection:{.55,.60,.65}) {
+        cv::Mat reflected=partial();
+        cv::Scalar blue;
+        const cv::Vec3f pigment(160,70,45),floor(185,182,180);
+        for(int c=0;c<3;++c) blue[c]=cvRound(pigment[c]*(1-reflection)+floor[c]*reflection);
+        cv::rectangle(reflected,{100,100},{1279,719},blue,-1);
+        located(reflected,{99.5f,99.5f},"desaturated blue reflection "+std::to_string(reflection),3);
     }
     for(int angle:{-80,-40,0,40,80,120,160}) {
         cv::Mat source(720,1280,CV_8UC3,cv::Scalar(185,182,180));
@@ -58,6 +79,11 @@ int main(int argc,char **argv) {
     image=partial(-30,-30);absent(image,"corner outside frame");
     image=cv::Mat(720,1280,CV_8UC3,cv::Scalar(185,182,180));
     cv::circle(image,{640,360},160,{160,70,45},-1);absent(image,"blue circular material");
+    for(int radius:{24,36,48,64}) {
+        cv::Mat round_object(720,1280,CV_8UC3,cv::Scalar(185,182,180));
+        cv::circle(round_object,{640,360},radius,{160,70,45},-1,cv::LINE_AA);
+        absent(round_object,"small blue circular material "+std::to_string(radius));
+    }
     image=cv::Mat(720,1280,CV_8UC3,cv::Scalar(185,182,180));
     cv::rectangle(image,{100,100},{500,500},{160,70,45},-1);absent(image,"unidentifiable four equivalent blue corners");
     const auto frame=encode_home_telemetry(cv::Point2f(231.2f,360.4f));

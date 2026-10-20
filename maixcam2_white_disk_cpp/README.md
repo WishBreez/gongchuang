@@ -1,18 +1,20 @@
 # MaixCAM2 白盘与三物料区域 C++ 工程
 
-本工程移植自 `maixcam2_white_disk_locator.py`。它与三圆环 C++ 工程使用同一套 USB 摄像头采集方式：`/dev/video0`、MJPG、1280×720、后台线程只保留最新完整帧。画面显示通过 MaixCDK `Display`，识别坐标基于原生 1280×720 画面。
+1.0.40 的物料识别支持红1、黄2、蓝3、绿4、黑5、浅蓝6，按智能搬运任务码分别识别和上报。蓝、浅蓝及黑色均可在 dual 菜单的 HSV 页面独立标定，保存后断电保留。详见 [HSV 标定说明](../docs/HSV_CALIBRATION.md)。
+
+本模块负责白盘定位、转盘物料识别和回家角点检测。它与三圆环 C++ 工程使用同一套 USB 摄像头采集方式：`/dev/video0`、MJPG、1280×720、后台线程只保留最新完整帧。画面显示通过 MaixCDK `Display`，识别坐标基于原生 1280×720 画面。
 
 ## 在 MaixVision 中运行
 
-1. 在 PC 上交叉编译本工程，并运行 `tools/prepare_maixvision.ps1`，将可执行文件和运行库放入 `maixvision_project`。
-2. 在 MaixVision 中打开 `maixvision_project/main.py`，运行项目。启动器自动执行同目录下的 C++ 程序；每次修改 C++ 后需重新编译并执行准备脚本，再运行 MaixVision。
-3. 默认启动白盘定位；独立项目可将 START_STAGE 改为 "material" 直接启动物料识别。短按 OK 不切换阶段，长按退出。双程序入口使用上位机串口命令切换阶段，实际切换时重启程序。
+1. 在 PC 上交叉编译两套 C++ 模块，从项目根目录执行 `powershell -ExecutionPolicy Bypass -File .\tools\prepare_maixvision.ps1`。
+2. 在 MaixVision 中打开整个 `maixcam2_dual_launcher` 文件夹，点击“运行项目”，选择 DISK 或 HOME。修改 C++ 后重新构建并同步。
+3. 白盘与物料阶段通过主控串口命令切换，冻结与恢复保留计数；长按 OK 返回菜单。
 
-白盘阶段以画面中心 `(640,360)` 为目标点 `(0,0)`，盘心是识别点；屏幕显示两处十字、黄色连线以及带正负号的 `dx/dy`。在 `maixvision_project/main.py` 设置 `SERIAL_PORT` 后，每个定位帧发送 `mode=02` 的 12 字节包；物料阶段每帧发送 mode=03 的 38 字节包，按左上、右上、中间下发送 color/flags，偏移 10 为总确认计数。空位为 7，允许重复；非空位互异，未知或未稳定时沿用旧颜色。抓取前发 target=04 并等成功应答冻结结果，完成后发 05 恢复并重建参照，计数保留。详见 [白盘与物料协议](COMMUNICATION_PROTOCOL.md)。
+白盘阶段以画面中心 `(640,360)` 为目标点 `(0,0)`，盘心是识别点；屏幕显示两处十字、黄色连线以及带正负号的 `dx/dy`。统一入口使用 UART4，每个定位帧发送 `mode=02` 的 12 字节包；物料阶段每帧发送 mode=03 的 38 字节包，按左上、右上、中间下发送 color/flags，偏移 10 为总确认计数。空位为 7，允许重复；非空位互异，未知或未稳定时沿用旧颜色。抓取前发 target=04 并等成功应答冻结结果，完成后发 05 恢复并重建参照，计数保留。详见 [白盘与物料协议](COMMUNICATION_PROTOCOL.md)。
 
 ## 白盘定位与调试
 
-`maixvision_project/main.py` 中的 `DISK_ROI=(120,0,1040,720)` 和 `RADIUS_MIN=325`、`RADIUS_MAX=700` 是针对 1280×720 USB 画面的搜索约束，对应拟合直径650～1400像素，用于排除爪子形成的小圆。ROI 是粗搜区域 `(x,y,宽,高)`，候选圆心也必须在其中；应给可见盘沿留足空间。半径单位为原图像素，椭圆使用两条半轴的平均值；粗搜、精拟合和后续跟踪都检查范围。若转盘接近画面边缘，应相应扩展 ROI。
+`../maixcam2_dual_launcher/main.py` 中的 `--disk-roi 120,0,1040,720`、`--radius-min 325`、`--radius-max 700` 是针对 1280×720 USB 画面的搜索约束，对应拟合直径650～1400像素，用于排除爪子形成的小圆。ROI 是粗搜区域 `(x,y,宽,高)`，候选圆心也必须在其中；应给可见盘沿留足空间。半径单位为原图像素，椭圆使用两条半轴的平均值；粗搜、精拟合和后续跟踪都检查范围。若转盘接近画面边缘，应相应扩展 ROI。
 
 白盘定位启动后，程序先在缩小图上用 Hough 圆和轮廓找粗圆，再在原图的候选盘沿附近沿径向采样。验证同时检查最长连续圆弧、角度分布、拟合误差；单独一小段圆弧不能确认白盘。首次锁定或大幅跳变后重新定位时，需连续五帧圆心与半径稳定，才显示绿色 `LOCKED` 并报告圆心。已锁定时逐帧验证盘沿，并平滑显示圆心和半径，缓慢移动不会因五帧静止条件变黄。黄色圆是尚未确认的本帧候选。丢失后显示 `SEARCHING`，日志输出一次 `disk center=none`；短暂丢失仍用旧位置帮助下一帧搜索，但不会将旧圆心当作本帧结果。锁定后优先局部追踪，质量降低时重新粗搜。
 
@@ -47,8 +49,8 @@ CSV 每行是一帧，含 `confirmed`、圆心/半径、粗圆候选数 `coarse_
 交叉编译（已配置 WSL 和 MaixCDK 的 PC）：
 
 ```powershell
-wsl -d Ubuntu-22.03 -- bash -lc 'cd /mnt/c/Users/breeze/Desktop/gongchuang/maixcam2_white_disk_cpp && export MAIXCDK_PATH=/mnt/c/Users/breeze/Desktop/gongchuang/vendor/MaixCDK && /home/breeze/.local/bin/maixcdk build -p maixcam2 --toolchain-id default'
-powershell -ExecutionPolicy Bypass -File .\maixcam2_white_disk_cpp\tools\prepare_maixvision.ps1
+wsl -d Ubuntu-22.04 -- bash -lc 'cd /mnt/c/Users/breeze/Desktop/gongchuang/maixcam2_white_disk_cpp && export MAIXCDK_PATH=/mnt/c/Users/breeze/Desktop/gongchuang/vendor/MaixCDK && /home/breeze/.local/bin/maixcdk build -p maixcam2 --toolchain-id default'
+powershell -ExecutionPolicy Bypass -File .\tools\prepare_maixvision.ps1
 ```
 
 命令行程序支持 `--help` 查看所有白盘搜索、回放、保存与显示选项。
@@ -57,10 +59,17 @@ powershell -ExecutionPolicy Bypass -File .\maixcam2_white_disk_cpp\tools\prepare
 
 物料阶段每处理帧只发送一帧mode=03完整结果，38字节。颜色与计数保持偏移4～10，阶段、参照就绪、运行标识及图像时序合并在同一帧。CRC位于36～37，覆盖2～35。04/05成功ACK后紧接一帧对应03结果，kind分别为1／2；共享UART锁确保整帧发送。
 
-主控同步更新03长度和解析器，并核对实际冻结结果后决定抓取。计数修复、冻结／恢复行为保留；位姿标定与实物验证见 [联调清单](../maixcam2_dual_launcher/GRASP_PROTOCOL_REVIEW.md)。
+主控同步更新03长度和解析器，并核对实际冻结结果后决定抓取。计数修复、冻结／恢复行为保留；位姿标定与实物验证见 [联调清单](../docs/GRASP_PROTOCOL_REVIEW.md)。
 
 ## HOME 回家角点模式
 
-`--home`进入独立的蓝色启停区角点检测流程，使用现有USB相机、显示、长按退出和串口发送组件；此流程不运行白盘／物料检测。双程序入口提供HOME按钮与target=07控制，统一设置UART4引脚，并读取mode=05、14字节结果。详见 [HOME协议与部署说明](../maixcam2_dual_launcher/UPPER_COMPUTER_INTEGRATION.md)。
+`--home`进入独立的蓝色启停区角点检测流程，使用现有USB相机、显示、长按退出和串口发送组件；此流程不运行白盘／物料检测。双程序入口提供HOME按钮与target=07控制，统一设置UART4引脚，并读取mode=05、14字节结果。详见 [HOME协议与部署说明](../docs/UPPER_COMPUTER_INTEGRATION.md)。
 
 `tests/home_locator_test.cpp`包含局部入画、旋转、亮度、遮挡、丢失、歧义拒绝与mode=05协议检查；可传入两张参考照片验证完整视图及无红线局部裁切。使用主机OpenCV构建时链接`home_locator.cpp`和`telemetry_protocol.cpp`。
+
+
+### HOME 1.0.33
+
+首次用稀疏 RGB 采样扫描全图；找到角点后，优先在上帧位置附近重新测量当前帧，失败立即全图搜索。模糊产生的短折线会先合并，再用原图明暗边缘精修，并检查两段边线方向一致性以拒绝圆形蓝物料。失去目标后立即输出无效坐标。显示采用 640×360 预览，检测与串口坐标仍为 1280×720 原图坐标。
+
+HOME perf 包含 mask_ms、candidate_ms、refine_ms、display_ms、wait_ms、capture_fps、decode_ms、valid_frames 与 local_frames。valid_frames 表示窗口内成功帧／处理帧数；valid 保留为当前打印帧的状态。串口 mode=05、14 字节字段与 CRC 不变。

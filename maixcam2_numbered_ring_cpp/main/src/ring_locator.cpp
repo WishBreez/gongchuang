@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <future>
+#include <limits>
 #include <numeric>
 #include <tuple>
 #include <opencv2/imgproc.hpp>
@@ -17,13 +18,22 @@ double elapsed_ms(Clock::time_point a, Clock::time_point b) {
 }
 float distance(cv::Point2f a, cv::Point2f b) { return cv::norm(a - b); }
 float median3(float a, float b, float c) { return a + b + c - std::min({a,b,c}) - std::max({a,b,c}); }
+bool valid_box(const Detection &box) {
+    // Reject malformed geometry before sorting, cropping or drawing it.
+    constexpr float limit=float(std::numeric_limits<int>::max()/4);
+    for(float value:{box.box.x,box.box.y,box.box.width,box.box.height,
+                     box.center.x,box.center.y,box.diameter})
+        if(!std::isfinite(value) || std::abs(value)>limit) return false;
+    return std::isfinite(box.score) && box.box.width>0 && box.box.height>0 && box.diameter>0;
+}
 cv::Rect ring_roi(const Detection &box, cv::Size size) {
+    if(size.width<=0 || size.height<=0 || !valid_box(box)) return {};
     const float hw = box.box.width * 1.10f * .5f;
     const float hh = box.box.height * 1.10f * .5f;
-    int x0 = std::clamp(static_cast<int>(std::floor(box.center.x - hw + 1e-9)), 0, size.width);
-    int y0 = std::clamp(static_cast<int>(std::floor(box.center.y - hh + 1e-9)), 0, size.height);
-    int x1 = std::clamp(static_cast<int>(std::ceil(box.center.x + hw - 1e-9)), 0, size.width);
-    int y1 = std::clamp(static_cast<int>(std::ceil(box.center.y + hh - 1e-9)), 0, size.height);
+    int x0 = int(std::floor(std::clamp(box.center.x - hw + 1e-9, 0., double(size.width))));
+    int y0 = int(std::floor(std::clamp(box.center.y - hh + 1e-9, 0., double(size.height))));
+    int x1 = int(std::ceil(std::clamp(box.center.x + hw - 1e-9, 0., double(size.width))));
+    int y1 = int(std::ceil(std::clamp(box.center.y + hh - 1e-9, 0., double(size.height))));
     return {x0, y0, x1-x0, y1-y0};
 }
 struct RankedContour {
@@ -182,6 +192,67 @@ std::vector<RingModel> ellipse_candidates(const cv::Mat &edges, const Detection 
     });
     return candidates;
 }
+// Refine only an already verified ellipse, in its original-resolution ROI.
+// Sampling a narrow normal band avoids a second contour search or global Hough.
+void refine_center(const cv::Mat &roi,cv::Point origin,RingModel &model,FitStats &stats) {
+    const auto start=Clock::now();
+    cv::Mat gray;
+    cv::cvtColor(roi,gray,cv::COLOR_BGR2GRAY);
+    cv::GaussianBlur(gray,gray,{3,3},.6);
+    auto pixel=[&](cv::Point2f p) {
+        int x=int(std::floor(p.x)),y=int(std::floor(p.y));
+        if(x<0 || y<0 || x+1>=gray.cols || y+1>=gray.rows) return -1.f;
+        const float fx=p.x-x,fy=p.y-y;
+        return (1-fy)*((1-fx)*gray.at<uchar>(y,x)+fx*gray.at<uchar>(y,x+1))+
+               fy*((1-fx)*gray.at<uchar>(y+1,x)+fx*gray.at<uchar>(y+1,x+1));
+    };
+    const auto coarse=model.ellipse;
+    const cv::Point2f center=coarse.center-cv::Point2f(origin);
+    const float a=coarse.size.width*.5f,b=coarse.size.height*.5f;
+    const float angle=coarse.angle*kPi/180.f,co=std::cos(angle),si=std::sin(angle);
+    std::vector<cv::Point2f> points;
+    points.reserve(64);
+    std::array<bool,8> sectors{};
+    for(int i=0;i<64;++i) {
+        const float t=2*kPi*i/64,c=std::cos(t),sn=std::sin(t);
+        const cv::Point2f edge(center.x+co*a*c-si*b*sn,center.y+si*a*c+co*b*sn);
+        cv::Point2f normal(co*c/a-si*sn/b,si*c/a+co*sn/b);
+        normal*=1.f/cv::norm(normal);
+        std::array<float,9> gradients{};
+        int best=-1;float best_score=0;
+        for(int k=0;k<9;++k) {
+            const auto p=edge+normal*float(k-4);
+            float low=pixel(p-normal),high=pixel(p+normal);
+            if(low<0 || high<0) continue;
+            gradients[k]=std::abs(high-low);
+            float score=gradients[k]/(1.f+.25f*std::abs(k-4));
+            if(gradients[k]>=16 && score>best_score){best=k;best_score=score;}
+        }
+        if(best<=0 || best>=8) continue;
+        float offset=float(best-4);
+        float denominator=gradients[best-1]-2*gradients[best]+gradients[best+1];
+        if(denominator<-.01f)
+            offset+=std::clamp(.5f*(gradients[best-1]-gradients[best+1])/denominator,-.5f,.5f);
+        points.push_back(edge+normal*offset+cv::Point2f(origin));
+        sectors[i/8]=true;
+    }
+    if(points.size()>=44 && std::count(sectors.begin(),sectors.end(),true)==8) {
+        ++stats.ellipse_fits;
+        const auto refined=cv::fitEllipse(points);
+        const float old_min=std::min(coarse.size.width,coarse.size.height);
+        const float old_max=std::max(coarse.size.width,coarse.size.height);
+        const float new_min=std::min(refined.size.width,refined.size.height);
+        const float new_max=std::max(refined.size.width,refined.size.height);
+        if(distance(refined.center,coarse.center)<=2.f &&
+           std::abs(new_min-old_min)<=6.f && std::abs(new_max-old_max)<=6.f &&
+           new_min/new_max>=.82f) {
+            model.center=refined.center;
+            model.ellipse.center=refined.center;
+            if(model.outline) model.outline->center=refined.center;
+        }
+    }
+    stats.refine_ms=elapsed_ms(start,Clock::now());
+}
 int concentric_count(const RingModel &model,const std::vector<RingModel> &items) {
     std::vector<float> radii{model.radius};
     for (const auto &other:items) {
@@ -208,6 +279,7 @@ Detection make_detection(float x,float y,float w,float h,float score) {
 }
 
 std::vector<Detection> distinct_boxes(std::vector<Detection> boxes,int max_rois) {
+    boxes.erase(std::remove_if(boxes.begin(),boxes.end(),[](const auto &box){return !valid_box(box);}),boxes.end());
     std::stable_sort(boxes.begin(),boxes.end(),[](const auto &a,const auto &b){return a.score>b.score;});
     std::vector<Detection> distinct;
     for (const auto &box:boxes) {
@@ -240,7 +312,7 @@ std::optional<RingModel> fit_ring_center(const cv::Mat &frame,const Detection &b
     auto candidates=ellipse_candidates(edges,local,stats);
     stats.candidates_ms=elapsed_ms(candidate_start,Clock::now());
     for (auto &item:candidates) {
-        const cv::Point2f global(bounds.x+item.center.x/sx,bounds.y+item.center.y/sy);
+        const cv::Point2f global(bounds.x+(item.center.x+.5f)/sx-.5f,bounds.y+(item.center.y+.5f)/sy-.5f);
         item.center=global;
         item.radius/=scale;
         item.residual_px/=scale;
@@ -267,6 +339,7 @@ std::optional<RingModel> fit_ring_center(const cv::Mat &frame,const Detection &b
         return std::make_tuple(a.outline_radius,a.radius,a.num_rings,a.coverage,-a.residual_px)<
                std::make_tuple(b.outline_radius,b.radius,b.num_rings,b.coverage,-b.residual_px);
     });
+    refine_center(roi,bounds.tl(),*best,stats);
     return *best;
 }
 
@@ -341,6 +414,7 @@ LocateResult RingLocator::step(const cv::Mat &frame,const std::vector<Detection>
         result.ring_work_ms+=item.elapsed;
         result.preprocess_ms+=item.stats.preprocess_ms;
         result.candidates_ms+=item.stats.candidates_ms;
+        result.refine_ms+=item.stats.refine_ms;
         result.ellipse_fits+=item.stats.ellipse_fits;
         ++result.roi_attempts;
         if (!item.model) {
@@ -434,6 +508,11 @@ LocateResult RingLocator::step(const cv::Mat &frame,const std::vector<Detection>
             if (score>best) {best=score;result.middle_yolo_fallback=box;}
         }
     }
+    finish(result);
+    return result;
+}
+
+void RingLocator::finish(LocateResult &result) {
     if (result.confirmed()) {
         for (int label=0;label<3;++label) {
             Ring &ring=result.rings[result.numbered[label]];
@@ -464,5 +543,41 @@ LocateResult RingLocator::step(const cv::Mat &frame,const std::vector<Detection>
         for (auto &outline:display_outlines_) outline.reset();
         if (++trio_misses_>2) last_trio_.reset();
     }
+}
+
+std::optional<LocateResult> RingLocator::track(const cv::Mat &frame) {
+    if(!last_trio_ || trio_misses_!=0 || frame.empty()) return {};
+    LocateResult result;
+    const auto start=Clock::now();
+    std::array<cv::Point2f,3> shifts;
+    for(int i=0;i<3;++i) {
+        const auto &prior=(*last_trio_)[i];
+        auto seed=make_detection(prior.center.x-prior.box.box.width*.5f,
+                                 prior.center.y-prior.box.box.height*.5f,
+                                 prior.box.box.width,prior.box.box.height,prior.box.score);
+        FitStats stats;
+        auto model=fit_ring_center(frame,seed,stats);
+        // Every tracked coordinate must have current-frame contour evidence.
+        if(!model || model->coverage<.65f ||
+           distance(model->center,prior.center)>std::min(16.f,.16f*prior.diameter) ||
+           std::abs(model->radius-prior.model.radius)>.10f*prior.model.radius) return {};
+        Ring ring=prior;
+        ring.center=model->center;ring.model=*model;ring.box=seed;
+        ring.diameter=2.f*(model->outline?model->outline_radius:.5f*seed.diameter);
+        ring.recovered=false;ring.display_held=false;ring.display_ellipse.reset();
+        shifts[i]=ring.center-prior.center;
+        result.rings.push_back(std::move(ring));
+        result.preprocess_ms+=stats.preprocess_ms;
+        result.candidates_ms+=stats.candidates_ms;
+        result.refine_ms+=stats.refine_ms;
+        result.ellipse_fits+=stats.ellipse_fits;
+        ++result.roi_attempts;
+    }
+    auto geometry=evaluate_triplet(result.rings[0],result.rings[1],result.rings[2]);
+    if(!geometry || geometry->normalised_error>.08f ||
+       distance(shifts[0],shifts[1])>8.f || distance(shifts[1],shifts[2])>8.f) return {};
+    result.geometry=geometry;result.numbered={{0,1,2}};result.local_tracking=true;
+    result.ring_work_ms=elapsed_ms(start,Clock::now());
+    finish(result);
     return result;
 }

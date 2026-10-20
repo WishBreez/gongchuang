@@ -7,6 +7,7 @@
 #include <opencv2/core.hpp>
 
 #include "disk_locator.hpp"
+#include "edge_alignment.hpp"
 
 // Disk alignment uses mode 2; material results use mode 3.
 constexpr uint8_t kModeWhiteDisk=2;
@@ -35,3 +36,5 @@ uint16_t telemetry_crc16(const uint8_t *data,size_t size);
 
 // Home mode 05: state, absolute x/y, dx/dy, CRC; 14 bytes.
 std::vector<uint8_t> encode_home_telemetry(std::optional<cv::Point2f> point);
+// Edge mode 06: normal error px, image angle error in 0.01 degree, line x/y; 14 bytes.
+std::vector<uint8_t> encode_edge_telemetry(const EdgeResult &result,bool running);
